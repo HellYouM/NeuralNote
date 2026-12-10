@@ -67,6 +67,12 @@ RegionRetryPanel::RegionRetryPanel(NeuralNoteAudioProcessor& inProcessor)
     , mStartLabel("start", "Start")
     , mEndLabel("end", "End")
     , mGroupsButton("groups")
+    , mTimingButton("timing")
+    , mDynamicsButton("dynamics")
+    , mDisplacementButton("displacement")
+    , mStrengthButton("strength")
+    , mMinVelocityButton("minvel")
+    , mMaxVelocityButton("maxvel")
     , mRetryButton("retry")
     , mCancelButton("cancel")
     , mCurrentButton("current")
@@ -103,6 +109,12 @@ RegionRetryPanel::RegionRetryPanel(NeuralNoteAudioProcessor& inProcessor)
 
     const ButtonSetup setups[] = {
         {&mGroupsButton, "All instruments", false},
+        {&mTimingButton, "Timing", false},
+        {&mDynamicsButton, "Dynamics", false},
+        {&mDisplacementButton, "\u00b1100 ms", false},
+        {&mStrengthButton, "100%", false},
+        {&mMinVelocityButton, "Min 20", false},
+        {&mMaxVelocityButton, "Max 120", false},
         {&mRetryButton, "Retry", true},
         {&mCancelButton, "Cancel", false},
         {&mCurrentButton, "Current", false},
@@ -119,10 +131,23 @@ RegionRetryPanel::RegionRetryPanel(NeuralNoteAudioProcessor& inProcessor)
         addAndMakeVisible(*setup.button);
     }
 
+    mTimingButton.setClickingTogglesState(true);
+    mDynamicsButton.setClickingTogglesState(true);
+    mDisplacementButton.setLabel(_displacementLabel(), nn::fonts::buttonLabel());
+    mStrengthButton.setLabel(_strengthLabel(), nn::fonts::buttonLabel());
+    mMinVelocityButton.setLabel(_minVelocityLabel(), nn::fonts::buttonLabel());
+    mMaxVelocityButton.setLabel(_maxVelocityLabel(), nn::fonts::buttonLabel());
+
     mCurrentButton.setColour(NnFlatButton::backgroundOnColourId, nn::colours::accentFillToggle());
     mCandidateButton.setColour(NnFlatButton::backgroundOnColourId, nn::colours::accentFillToggle());
 
     mGroupsButton.setTooltip("Instruments this retry conditions on. Does not change the full-song selection.");
+    mTimingButton.setTooltip("Refine the onset timing of the selected passage instead of retrying the model.");
+    mDynamicsButton.setTooltip("Estimate velocities for the selected passage from the audio instead of retrying the model.");
+    mDisplacementButton.setTooltip("How far a note's onset may be moved. Bounded and never persisted.");
+    mStrengthButton.setTooltip("How much of the estimated velocity is blended in. Not persisted.");
+    mMinVelocityButton.setTooltip("Lower bound the estimated velocity maps onto. Not persisted.");
+    mMaxVelocityButton.setTooltip("Upper bound the estimated velocity maps onto. Not persisted.");
     mRetryButton.setTooltip("Transcribe just this passage and review the result before keeping it.");
     mCancelButton.setTooltip("Stop a running retry or discard a candidate.");
     mCurrentButton.setTooltip("Audition the current accepted notes.");
@@ -132,6 +157,46 @@ RegionRetryPanel::RegionRetryPanel(NeuralNoteAudioProcessor& inProcessor)
     mUndoButton.setTooltip("Restore the notes the last accepted retry replaced.");
 
     mGroupsButton.onClick = [this] { _showGroupsMenu(); };
+    mTimingButton.onClick = [this] {
+        mTimingMode = mTimingButton.getToggleState();
+
+        if (mTimingMode) {
+            mDynamicsMode = false;
+            mDynamicsButton.setToggleState(false, juce::dontSendNotification);
+        }
+
+        mErrorText.clear();
+        mRetryButton.setLabel(mDynamicsMode ? "Estimate" : (mTimingMode ? "Refine" : "Retry"),
+                              nn::fonts::buttonLabel());
+        mRetryButton.setTooltip(mDynamicsMode
+                                    ? "Estimate this passage's velocities from the audio and review them before keeping."
+                                    : (mTimingMode
+                                           ? "Move the onsets of this passage to where the audio attacks are."
+                                           : "Transcribe just this passage and review the result before keeping it."));
+        _refreshFromManager();
+    };
+    mDynamicsButton.onClick = [this] {
+        mDynamicsMode = mDynamicsButton.getToggleState();
+
+        if (mDynamicsMode) {
+            mTimingMode = false;
+            mTimingButton.setToggleState(false, juce::dontSendNotification);
+        }
+
+        mErrorText.clear();
+        mRetryButton.setLabel(mDynamicsMode ? "Estimate" : (mTimingMode ? "Refine" : "Retry"),
+                              nn::fonts::buttonLabel());
+        mRetryButton.setTooltip(mDynamicsMode
+                                    ? "Estimate this passage's velocities from the audio and review them before keeping."
+                                    : (mTimingMode
+                                           ? "Move the onsets of this passage to where the audio attacks are."
+                                           : "Transcribe just this passage and review the result before keeping it."));
+        _refreshFromManager();
+    };
+    mDisplacementButton.onClick = [this] { _showDisplacementMenu(); };
+    mStrengthButton.onClick = [this] { _showStrengthMenu(); };
+    mMinVelocityButton.onClick = [this] { _showMinVelocityMenu(); };
+    mMaxVelocityButton.onClick = [this] { _showMaxVelocityMenu(); };
     mRetryButton.onClick = [this] { _start(); };
     mCancelButton.onClick = [this] { _cancel(); };
     mCurrentButton.onClick = [this] {
@@ -222,10 +287,20 @@ void RegionRetryPanel::_refreshFromManager()
     const bool fields_live = populated && idle;
     mStartField.setEnabled(fields_live);
     mEndField.setEnabled(fields_live);
-    mGroupsButton.setEnabled(fields_live);
+    mGroupsButton.setEnabled(fields_live && !mTimingMode && !mDynamicsMode);
+    mTimingButton.setEnabled(fields_live);
+    mTimingButton.setToggleState(mTimingMode, juce::dontSendNotification);
+    mDynamicsButton.setEnabled(fields_live);
+    mDynamicsButton.setToggleState(mDynamicsMode, juce::dontSendNotification);
+    mDisplacementButton.setEnabled(fields_live && mTimingMode);
+    mStrengthButton.setEnabled(fields_live && mDynamicsMode);
+    mMinVelocityButton.setEnabled(fields_live && mDynamicsMode);
+    mMaxVelocityButton.setEnabled(fields_live && mDynamicsMode);
     mRetryButton.setEnabled(fields_live && mSelection.end > mSelection.start);
     mCancelButton.setEnabled(state == RegionRetryController::State::Running || reviewing);
 
+    const bool timing = manager->getRegionRetryOperation() == TranscriptionManager::RetryOperation::TimingRefinement;
+    const bool dynamics = manager->getRegionRetryOperation() == TranscriptionManager::RetryOperation::Dynamics;
     const auto& composition = manager->getRegionRetryComposition();
     const bool can_commit = reviewing && composition.valid;
     mCurrentButton.setEnabled(reviewing);
@@ -240,32 +315,55 @@ void RegionRetryPanel::_refreshFromManager()
     mAcceptButton.setToggleState(mAwaitingEmptyConfirmation, juce::dontSendNotification);
 
     if (state == RegionRetryController::State::Running) {
-        mStatusText =
-            "Retrying " + formatSeconds(mSelection.end - mSelection.start) + " s  |  "
+        mStatusText = (dynamics ? "Estimating " : (timing ? "Refining " : "Retrying "))
+            + formatSeconds(mSelection.end - mSelection.start) + " s  |  "
             + juce::String(juce::roundToInt(mProgress * 100.0)) + "%";
     } else if (reviewing) {
-        mStatusText = "Keep " + juce::String(static_cast<int>(composition.protectedNotes.size()))
-            + "  |  Remove " + juce::String(static_cast<int>(composition.removedNotes.size()))
-            + "  |  Add " + juce::String(static_cast<int>(composition.insertedNotes.size()))
-            + "  |  Context " + juce::String(static_cast<int>(composition.contextOnlyNotes.size()));
+        if (timing) {
+            const auto& proposal = manager->getTimingRefinementProposal();
+            mStatusText = "Move " + juce::String(static_cast<int>(proposal.changedCount)) + " onset(s)  |  Eligible "
+                + juce::String(static_cast<int>(proposal.eligibleCount)) + "  |  Abstained "
+                + juce::String(static_cast<int>(proposal.abstainedCount));
 
-        if (!composition.boundaryConflicts.empty()) {
-            mStatusText += "  |  " + juce::String(static_cast<int>(composition.boundaryConflicts.size()))
-                + " boundary conflict(s)";
-        }
+            if (proposal.changedCount == 0) {
+                mStatusText = "No onset moves with clear enough evidence in this passage.";
+            }
+        } else if (dynamics) {
+            const auto& result = manager->getDynamicsResult();
+            mStatusText = "Estimate " + juce::String(static_cast<int>(result.estimatedCount))
+                + "  |  Unchanged " + juce::String(static_cast<int>(result.unchangedCount))
+                + "  |  Unsupported " + juce::String(static_cast<int>(result.unsupportedCount));
 
-        if (!composition.groupChanges.empty()) {
-            mStatusText += "  |  " + juce::String(static_cast<int>(composition.groupChanges.size()))
-                + " group change(s)";
-        }
+            if (result.estimatedCount == 0) {
+                mStatusText = "No velocities change with clear enough evidence in this passage.";
+            }
+        } else {
+            mStatusText = "Keep " + juce::String(static_cast<int>(composition.protectedNotes.size()))
+                + "  |  Remove " + juce::String(static_cast<int>(composition.removedNotes.size()))
+                + "  |  Add " + juce::String(static_cast<int>(composition.insertedNotes.size()))
+                + "  |  Context " + juce::String(static_cast<int>(composition.contextOnlyNotes.size()));
 
-        if (mAwaitingEmptyConfirmation) {
-            mStatusText = "The candidate removes every note. Accept again to confirm.";
+            if (!composition.boundaryConflicts.empty()) {
+                mStatusText += "  |  " + juce::String(static_cast<int>(composition.boundaryConflicts.size()))
+                    + " boundary conflict(s)";
+            }
+
+            if (!composition.groupChanges.empty()) {
+                mStatusText += "  |  " + juce::String(static_cast<int>(composition.groupChanges.size()))
+                    + " group change(s)";
+            }
+
+            if (mAwaitingEmptyConfirmation) {
+                mStatusText = "The candidate removes every note. Accept again to confirm.";
+            }
         }
     } else if (state == RegionRetryController::State::Idle) {
         switch (controller.getOutcome()) {
             case RegionRetryController::Outcome::Accepted:
-                mStatusText = "Accepted. Undo restores the previous notes.";
+                mStatusText = dynamics
+                    ? "Dynamics estimate accepted. Undo restores the previous velocities."
+                    : (timing ? "Timing refinement accepted. Undo restores the previous onsets."
+                              : "Accepted. Undo restores the previous notes.");
                 break;
             case RegionRetryController::Outcome::Rejected:
                 mStatusText = "Candidate rejected.";
@@ -336,8 +434,28 @@ void RegionRetryPanel::_start()
     mErrorText.clear();
     mAwaitingEmptyConfirmation = false;
 
+    auto* manager = mProcessor.getTranscriptionManager();
     std::string error;
-    if (!mProcessor.getTranscriptionManager()->startRegionRetry(mSelection, RegionRetry::DEFAULT_CONTEXT_SECONDS, mGroups, &error)) {
+
+    if (mTimingMode) {
+        TimingRefinement::Parameters parameters;
+        parameters.enabled = true;
+        parameters.maxDisplacementSeconds = mDisplacementSeconds;
+
+        if (!manager->startTimingRefinement(
+                mSelection, RegionRetry::DEFAULT_CONTEXT_SECONDS, parameters, &error)) {
+            mErrorText = juce::String(error);
+        }
+    } else if (mDynamicsMode) {
+        DynamicsEstimator::Settings settings;
+        settings.strength = mStrength;
+        settings.minVelocity = mMinVelocity;
+        settings.maxVelocity = mMaxVelocity;
+
+        if (!manager->startDynamics(mSelection, settings, &error)) {
+            mErrorText = juce::String(error);
+        }
+    } else if (!manager->startRegionRetry(mSelection, RegionRetry::DEFAULT_CONTEXT_SECONDS, mGroups, &error)) {
         mErrorText = juce::String(error);
     }
 
@@ -385,6 +503,109 @@ void RegionRetryPanel::_undo()
     }
 
     _refreshFromManager();
+}
+
+void RegionRetryPanel::_showDisplacementMenu()
+{
+    // Bounded presets, all inside TimingRefinement's allowed range. A free drag could be set past
+    // the hard cap, which the operation would then refuse.
+    static constexpr double options[] = {0.02, 0.05, 0.10, 0.20};
+
+    juce::PopupMenu menu;
+
+    for (int index = 0; index < 4; ++index) {
+        menu.addItem(index + 1,
+                     juce::String(juce::roundToInt(options[index] * 1000.0)) + " ms",
+                     true,
+                     std::abs(mDisplacementSeconds - options[index]) < 1e-6);
+    }
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&mDisplacementButton), [this](int inResult) {
+        if (inResult <= 0 || inResult > 4) {
+            return;
+        }
+
+        static constexpr double values[] = {0.02, 0.05, 0.10, 0.20};
+        mDisplacementSeconds = values[inResult - 1];
+        mDisplacementButton.setLabel(_displacementLabel(), nn::fonts::buttonLabel());
+        _refreshFromManager();
+    });
+}
+
+void RegionRetryPanel::_showStrengthMenu()
+{
+    // Bounded presets, all inside DynamicsEstimator's allowed range.
+    static constexpr double options[] = {0.25, 0.5, 0.75, 1.0};
+
+    juce::PopupMenu menu;
+
+    for (int index = 0; index < 4; ++index) {
+        menu.addItem(index + 1,
+                     juce::String(juce::roundToInt(options[index] * 100.0)) + "%",
+                     true,
+                     std::abs(mStrength - options[index]) < 1e-6);
+    }
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&mStrengthButton), [this](int inResult) {
+        if (inResult <= 0 || inResult > 4) {
+            return;
+        }
+
+        static constexpr double values[] = {0.25, 0.5, 0.75, 1.0};
+        mStrength = values[inResult - 1];
+        mStrengthButton.setLabel(_strengthLabel(), nn::fonts::buttonLabel());
+        _refreshFromManager();
+    });
+}
+
+void RegionRetryPanel::_showMinVelocityMenu()
+{
+    static constexpr int options[] = {1, 10, 20, 40};
+
+    juce::PopupMenu menu;
+
+    for (int index = 0; index < 4; ++index) {
+        menu.addItem(index + 1,
+                     "Min " + juce::String(options[index]),
+                     true,
+                     mMinVelocity == options[index]);
+    }
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&mMinVelocityButton), [this](int inResult) {
+        if (inResult <= 0 || inResult > 4) {
+            return;
+        }
+
+        static constexpr int values[] = {1, 10, 20, 40};
+        mMinVelocity = values[inResult - 1];
+        mMinVelocityButton.setLabel(_minVelocityLabel(), nn::fonts::buttonLabel());
+        _refreshFromManager();
+    });
+}
+
+void RegionRetryPanel::_showMaxVelocityMenu()
+{
+    static constexpr int options[] = {80, 100, 120, 127};
+
+    juce::PopupMenu menu;
+
+    for (int index = 0; index < 4; ++index) {
+        menu.addItem(index + 1,
+                     "Max " + juce::String(options[index]),
+                     true,
+                     mMaxVelocity == options[index]);
+    }
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&mMaxVelocityButton), [this](int inResult) {
+        if (inResult <= 0 || inResult > 4) {
+            return;
+        }
+
+        static constexpr int values[] = {80, 100, 120, 127};
+        mMaxVelocity = values[inResult - 1];
+        mMaxVelocityButton.setLabel(_maxVelocityLabel(), nn::fonts::buttonLabel());
+        _refreshFromManager();
+    });
 }
 
 void RegionRetryPanel::_showGroupsMenu()
@@ -441,6 +662,26 @@ juce::String RegionRetryPanel::_groupsLabel() const
     return juce::String(static_cast<int>(mGroups.size())) + " instruments";
 }
 
+juce::String RegionRetryPanel::_displacementLabel() const
+{
+    return "\u00b1" + juce::String(juce::roundToInt(mDisplacementSeconds * 1000.0)) + " ms";
+}
+
+juce::String RegionRetryPanel::_strengthLabel() const
+{
+    return juce::String(juce::roundToInt(mStrength * 100.0)) + "%";
+}
+
+juce::String RegionRetryPanel::_minVelocityLabel() const
+{
+    return "Min " + juce::String(mMinVelocity);
+}
+
+juce::String RegionRetryPanel::_maxVelocityLabel() const
+{
+    return "Max " + juce::String(mMaxVelocity);
+}
+
 void RegionRetryPanel::paint(juce::Graphics& g)
 {
     g.fillAll(nn::colours::bgGutter);
@@ -478,7 +719,14 @@ void RegionRetryPanel::resized()
     first.removeFromLeft(6);
     mCancelButton.setBounds(first.removeFromRight(64));
     first.removeFromLeft(6);
-    mGroupsButton.setBounds(first.removeFromLeft(juce::jmin(220, first.getWidth())));
+
+    mTimingButton.setBounds(first.removeFromRight(66));
+    first.removeFromLeft(6);
+    mDisplacementButton.setBounds(first.removeFromRight(84));
+    first.removeFromLeft(6);
+    mDynamicsButton.setBounds(first.removeFromRight(78));
+    first.removeFromLeft(6);
+    mGroupsButton.setBounds(first);
 
     bounds.removeFromTop(4);
 
@@ -492,6 +740,12 @@ void RegionRetryPanel::resized()
     mRejectButton.setBounds(second.removeFromLeft(60));
     second.removeFromLeft(4);
     mUndoButton.setBounds(second.removeFromLeft(56));
+    second.removeFromLeft(4);
+    mStrengthButton.setBounds(second.removeFromLeft(74));
+    second.removeFromLeft(4);
+    mMinVelocityButton.setBounds(second.removeFromLeft(74));
+    second.removeFromLeft(4);
+    mMaxVelocityButton.setBounds(second.removeFromLeft(74));
 }
 
 void RegionRetryPanel::timerCallback()

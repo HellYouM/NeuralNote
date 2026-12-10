@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "DynamicsEstimator.h"
 #include "InstrumentPreset.h"
 #include "InstrumentPresetSettings.h"
 #include "InstrumentPresetState.h"
@@ -27,10 +28,12 @@
 #include "RegionRetry.h"
 #include "RegionRetryController.h"
 #include "RegionRetryState.h"
+#include "TimingRefinement.h"
 #include "TranscriptionResult.h"
 #include "NnId.h"
 #include "PianoRollRange.h"
 #include "SynthEvent.h"
+#include "TranscriptionConstants.h"
 #include "WaveformBars.h"
 #include "WaveformPeaks.h"
 
@@ -3286,7 +3289,230 @@ void testExportedMidiAfterRetryKeepsProtectedNotesAndTiming()
     out.deleteFile();
 }
 
+// -------------------------------------------------------------------------------------------------
+// Timing refinement. The fixtures are synthetic step attacks -- silence, then a constant amplitude
+// -- so the "true" onset is exact and the detector's answer can be checked against it. None of this
+// claims musical improvement; it checks the bounded, deterministic contract.
+
+constexpr double TIMING_RATE = 16000.0;
+
+std::vector<float> makeStepAttack(double inDurationSeconds, double inOnsetSeconds, float inAmplitude)
+{
+    const int num_samples = static_cast<int>(std::llround(TIMING_RATE * inDurationSeconds));
+    const int onset_sample = static_cast<int>(std::llround(TIMING_RATE * inOnsetSeconds));
+
+    std::vector<float> samples(static_cast<std::size_t>(std::max(0, num_samples)), 0.0f);
+
+    for (int i = std::max(0, onset_sample); i < num_samples; ++i) {
+        samples[static_cast<std::size_t>(i)] = inAmplitude;
+    }
+
+    return samples;
+}
+
+TimingRefinement::Parameters timingParameters(double inDisplacement = 0.100)
+{
+    TimingRefinement::Parameters parameters;
+    parameters.enabled = true;
+    parameters.maxDisplacementSeconds = inDisplacement;
+    return parameters;
+}
+
+bool sameChanges(const std::vector<TimingRefinement::Change>& inA,
+                 const std::vector<TimingRefinement::Change>& inB)
+{
+    if (inA.size() != inB.size()) {
+        return false;
+    }
+
+    for (std::size_t i = 0; i < inA.size(); ++i) {
+        if (!juce::exactlyEqual(inA[i].oldOnset, inB[i].oldOnset)
+            || !juce::exactlyEqual(inA[i].newOnset, inB[i].newOnset) || inA[i].pitch != inB[i].pitch
+            || inA[i].program != inB[i].program) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void testTimingRefinementDisabledIsIdentity()
+{
+    const std::vector<float> samples = makeStepAttack(3.0, 1.0, 0.6f);
+    const std::vector<NoteEvent> baseline {makeNote(1.05, 1.6, 60)};
+
+    TimingRefinement::Parameters disabled;
+    check(!disabled.enabled, "timing refinement is off by default");
+
+    const auto proposal = TimingRefinement::refine(
+        samples.data(), static_cast<int>(samples.size()), TIMING_RATE, {0.5, 2.0}, baseline, disabled);
+
+    check(!proposal.valid, "a disabled timing refinement refuses to run");
+    check(!proposal.error.empty(), "a disabled timing refinement explains why it did nothing");
+    check(proposal.notes.empty(), "a refused timing refinement carries no notes to accept");
+}
+
+void testTimingRefinementRejectsInvalidParameters()
+{
+    std::string error;
+    check(!TimingRefinement::areValidParameters(timingParameters(0.0), &error),
+          "a zero displacement is rejected");
+    check(!TimingRefinement::areValidParameters(timingParameters(10.0), &error),
+          "a displacement past the hard cap is rejected");
+    check(!TimingRefinement::areValidParameters(timingParameters(std::numeric_limits<double>::quiet_NaN()), &error),
+          "a NaN displacement is rejected");
+
+    TimingRefinement::Parameters bad_confidence = timingParameters();
+    bad_confidence.minConfidence = 2.0;
+    check(!TimingRefinement::areValidParameters(bad_confidence, &error), "an out-of-range confidence is rejected");
+
+    const std::vector<float> samples = makeStepAttack(2.0, 1.0, 0.6f);
+    const auto proposal = TimingRefinement::refine(
+        samples.data(), static_cast<int>(samples.size()), TIMING_RATE, {0.5, 1.8}, {makeNote(1.0, 1.5, 60)}, timingParameters(10.0));
+    check(!proposal.valid, "an invalid displacement fails the run instead of clamping silently");
+}
+
+void testTimingRefinementMovesALateOnset()
+{
+    const std::vector<float> samples = makeStepAttack(3.0, 1.000, 0.6f);
+    const std::vector<NoteEvent> baseline {makeNote(1.050, 1.600, 60)}; // onset 50 ms late
+
+    const auto proposal = TimingRefinement::refine(
+        samples.data(), static_cast<int>(samples.size()), TIMING_RATE, {0.5, 2.0}, baseline, timingParameters());
+
+    check(proposal.valid, "a valid timing refinement succeeds: " + proposal.error);
+    check(proposal.eligibleCount == 1, "the single contained note is eligible");
+    check(proposal.changedCount == 1, "a note 50 ms off a clear attack moves");
+    check(std::abs(proposal.notes[0].startTime - 1.000) < 0.010, "the onset lands on the attack");
+    check(juce::exactlyEqual(proposal.notes[0].endTime, 1.600), "the release is left exactly as it was");
+    check(proposal.notes[0].pitch == 60 && proposal.notes[0].program == 0
+              && juce::exactlyEqual(proposal.notes[0].amplitude, baseline[0].amplitude),
+          "a moved onset keeps its pitch, program and amplitude");
+    check(proposal.changes.size() == 1 && juce::exactlyEqual(proposal.changes[0].oldOnset, 1.050)
+              && std::abs(proposal.changes[0].newOnset - 1.000) < 0.010,
+          "the change reports the exact old and new onset");
+}
+
+void testTimingRefinementLeavesAnAlignedOnsetAlone()
+{
+    const std::vector<float> samples = makeStepAttack(3.0, 1.000, 0.6f);
+    const std::vector<NoteEvent> baseline {makeNote(1.001, 1.600, 60)}; // within the jitter floor
+
+    const auto proposal = TimingRefinement::refine(
+        samples.data(), static_cast<int>(samples.size()), TIMING_RATE, {0.5, 2.0}, baseline, timingParameters());
+
+    check(proposal.valid && proposal.eligibleCount == 1, "the aligned note is still eligible");
+    check(proposal.changedCount == 0, "an already-aligned onset is not nudged");
+    check(sameNotes(proposal.notes, baseline), "an unchanged proposal returns the baseline exactly");
+}
+
+void testTimingRefinementAbstainsWithoutEvidence()
+{
+    const std::vector<NoteEvent> baseline {makeNote(1.0, 1.5, 60)};
+
+    const std::vector<float> silence(static_cast<std::size_t>(TIMING_RATE * 2.0), 0.0f);
+    const auto on_silence = TimingRefinement::refine(
+        silence.data(), static_cast<int>(silence.size()), TIMING_RATE, {0.5, 1.8}, baseline, timingParameters());
+    check(on_silence.valid && on_silence.changedCount == 0 && on_silence.abstainedCount == 1,
+          "silence is an abstention, not a move");
+
+    const std::vector<float> flat(static_cast<std::size_t>(TIMING_RATE * 2.0), 0.5f);
+    const auto on_flat = TimingRefinement::refine(
+        flat.data(), static_cast<int>(flat.size()), TIMING_RATE, {0.5, 1.8}, baseline, timingParameters());
+    check(on_flat.valid && on_flat.changedCount == 0 && on_flat.abstainedCount == 1,
+          "a window with no attack is an abstention");
+}
+
+void testTimingRefinementAbstainsBeyondTheDisplacement()
+{
+    const std::vector<float> samples = makeStepAttack(3.0, 1.500, 0.6f); // attack 500 ms from the onset
+    const std::vector<NoteEvent> baseline {makeNote(1.000, 1.900, 60)};
+
+    const auto proposal = TimingRefinement::refine(
+        samples.data(), static_cast<int>(samples.size()), TIMING_RATE, {0.5, 2.0}, baseline, timingParameters(0.050));
+
+    check(proposal.valid && proposal.changedCount == 0, "an attack outside the search window is not chased");
+    check(sameNotes(proposal.notes, baseline), "a note outside the search window comes back unchanged");
+}
+
+void testTimingRefinementAbstainsBetweenTwoAttacks()
+{
+    // Two comparable attacks inside the search window: the first is not confidently "the" onset.
+    std::vector<float> samples(static_cast<std::size_t>(TIMING_RATE * 3.0), 0.0f);
+
+    for (int i = static_cast<int>(TIMING_RATE * 1.10); i < static_cast<int>(samples.size()); ++i) {
+        samples[static_cast<std::size_t>(i)] = 0.6f;
+    }
+
+    // A dip to zero between the two attacks, so there really are two edges.
+    for (int i = static_cast<int>(TIMING_RATE * 1.19); i < static_cast<int>(TIMING_RATE * 1.30); ++i) {
+        samples[static_cast<std::size_t>(i)] = 0.0f;
+    }
+
+    const std::vector<NoteEvent> baseline {makeNote(1.200, 1.700, 60)};
+    const auto proposal = TimingRefinement::refine(
+        samples.data(), static_cast<int>(samples.size()), TIMING_RATE, {0.5, 2.0}, baseline, timingParameters(0.200));
+
+    check(proposal.valid && proposal.changedCount == 0, "two comparable attacks abstain rather than pick one");
+}
+
+void testTimingRefinementLeavesIneligibleNotesUntouched()
+{
+    const std::vector<float> samples = makeStepAttack(3.0, 1.400, 0.6f);
+    // One note crossing the left edge (protected), one wholly before the selection, one inside.
+    const std::vector<NoteEvent> baseline {
+        makeNote(0.800, 1.200, 60), makeNote(0.200, 0.500, 62), makeNote(1.450, 1.900, 64)};
+
+    const auto proposal = TimingRefinement::refine(
+        samples.data(), static_cast<int>(samples.size()), TIMING_RATE, {1.0, 2.0}, baseline, timingParameters());
+
+    check(proposal.valid && proposal.eligibleCount == 1, "only the contained note is eligible");
+    check(sameNotes({proposal.notes[0]}, {baseline[0]}), "a note crossing the selection edge is protected");
+    check(sameNotes({proposal.notes[1]}, {baseline[1]}), "a note before the selection is untouched");
+    check(proposal.changedCount == 1 && std::abs(proposal.notes[2].startTime - 1.400) < 0.010,
+          "the contained note moves to its attack");
+}
+
+void testTimingRefinementPreservesRepeatedAttacks()
+{
+    // A previous same-pitch note ending at 1.00 bounds the next note's onset from below: even a
+    // clear attack before 1.00 cannot pull the onset across it, so the two notes cannot merge.
+    std::vector<float> samples(static_cast<std::size_t>(TIMING_RATE * 3.0), 0.0f);
+
+    for (int i = static_cast<int>(TIMING_RATE * 0.98); i < static_cast<int>(samples.size()); ++i) {
+        samples[static_cast<std::size_t>(i)] = 0.6f;
+    }
+
+    const std::vector<NoteEvent> baseline {makeNote(0.600, 1.000, 60), makeNote(1.050, 1.500, 60)};
+
+    const auto proposal = TimingRefinement::refine(
+        samples.data(), static_cast<int>(samples.size()), TIMING_RATE, {0.5, 2.0}, baseline, timingParameters(0.200));
+
+    check(proposal.valid, "the repeated-attack case runs: " + proposal.error);
+    check(proposal.notes.size() == baseline.size(), "a refinement never changes the note count");
+    check(sameNotes({proposal.notes[0]}, {baseline[0]}), "the earlier note is untouched");
+    // The later note's onset may not cross the earlier note's release, so it stays put here.
+    check(sameNotes({proposal.notes[1]}, {baseline[1]}),
+          "an onset is not pulled across the previous same-pitch note");
+}
+
+void testTimingRefinementIsDeterministic()
+{
+    const std::vector<float> samples = makeStepAttack(3.0, 1.000, 0.6f);
+    const std::vector<NoteEvent> baseline {makeNote(1.050, 1.600, 60), makeNote(2.100, 2.500, 64)};
+
+    const auto first = TimingRefinement::refine(
+        samples.data(), static_cast<int>(samples.size()), TIMING_RATE, {0.5, 2.8}, baseline, timingParameters());
+    const auto second = TimingRefinement::refine(
+        samples.data(), static_cast<int>(samples.size()), TIMING_RATE, {0.5, 2.8}, baseline, timingParameters());
+
+    check(sameNotes(first.notes, second.notes), "the same input gives the same notes");
+    check(first.changedCount == second.changedCount && sameChanges(first.changes, second.changes),
+          "the same input gives the same change list");
+}
+
 } // namespace
+
 
 /**
  * Child-process mode used by testProfileStoreLockContentionAcrossProcesses: takes the store's
@@ -3315,6 +3541,529 @@ static int runProfileLockHolder(const juce::StringArray& inArgs)
 
     return result.ok ? 0 : 3;
 }
+
+// Dynamics estimation: deterministic synthetic audio, the pure estimator only. These state the
+// contracts the manager will drive: relative evidence, a frozen per-instrument population,
+// identity at zero strength and honest abstention.
+namespace
+{
+constexpr double DYN_SR = 16000.0;
+constexpr int DYN_PROGRAM = 42;
+constexpr int DYN_OTHER_PROGRAM = 7;
+
+std::vector<float> dynAudio(double inSeconds)
+{
+    return std::vector<float>(static_cast<std::size_t>(std::llround(inSeconds * DYN_SR)), 0.0f);
+}
+
+void dynAddTone(std::vector<float>& inOut, double inStart, double inEnd, double inAmplitude, double inFrequency = 100.0)
+{
+    for (std::size_t i = 0; i < inOut.size(); ++i) {
+        const double t = static_cast<double>(i) / DYN_SR;
+
+        if (t >= inStart && t < inEnd) {
+            inOut[i] += static_cast<float>(inAmplitude
+                                           * std::sin(juce::MathConstants<double>::twoPi * inFrequency * t));
+        }
+    }
+}
+
+NoteEvent dynNote(double inStart, double inEnd, int inPitch, int inProgram, double inAmplitude)
+{
+    NoteEvent note = makeNote(inStart, inEnd, inPitch, inProgram);
+    note.amplitude = inAmplitude;
+    return note;
+}
+
+DynamicsEstimator::Settings dynSettings(double inStrength = 1.0, int inMinVelocity = 20, int inMaxVelocity = 120)
+{
+    DynamicsEstimator::Settings settings;
+    settings.strength = inStrength;
+    settings.minVelocity = inMinVelocity;
+    settings.maxVelocity = inMaxVelocity;
+    return settings;
+}
+
+DynamicsEstimator::Result dynEstimate(const std::vector<float>& inAudio,
+                                      const std::vector<NoteEvent>& inNotes,
+                                      const RegionRetry::SourceInterval& inSelection,
+                                      const DynamicsEstimator::Settings& inSettings = dynSettings())
+{
+    return DynamicsEstimator::estimate(inSettings,
+                                       DynamicsEstimator::AudioView {std::span<const float>(inAudio), DYN_SR, 0.0},
+                                       inNotes,
+                                       inSelection);
+}
+
+int dynVelocity(const NoteEvent& inNote)
+{
+    return DynamicsEstimator::velocityFromAmplitude(inNote.amplitude);
+}
+
+bool dynSameTimesPitchProgram(const NoteEvent& inA, const NoteEvent& inB)
+{
+    return inA.pitch == inB.pitch && inA.program == inB.program
+           && juce::exactlyEqual(inA.startTime, inB.startTime) && juce::exactlyEqual(inA.endTime, inB.endTime);
+}
+} // namespace
+
+// Internal linkage, like the tests above.
+namespace
+{
+void testDynamicsValidationRejectsBadInput()
+{
+    std::vector<float> audio = dynAudio(1.0);
+    dynAddTone(audio, 0.0, 1.0, 0.5);
+
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.5, 60, DYN_PROGRAM, 0.5)};
+    const RegionRetry::SourceInterval selection {0.0, 1.0};
+
+    check(!dynEstimate(audio, notes, selection, dynSettings(1.5)).valid, "strength above one is rejected");
+
+    DynamicsEstimator::Settings nan_strength = dynSettings();
+    nan_strength.strength = std::numeric_limits<double>::quiet_NaN();
+    check(!dynEstimate(audio, notes, selection, nan_strength).valid, "a non-finite strength is rejected");
+
+    check(!dynEstimate(audio, notes, selection, dynSettings(1.0, 0, 120)).valid,
+          "a zero minimum velocity is rejected");
+    check(!dynEstimate(audio, notes, selection, dynSettings(1.0, 100, 50)).valid,
+          "a minimum above the maximum is rejected");
+
+    const DynamicsEstimator::AudioView zero_rate {std::span<const float>(audio), 0.0, 0.0};
+    check(!DynamicsEstimator::estimate(dynSettings(), zero_rate, notes, selection).valid,
+          "a non-positive sample rate is rejected");
+
+    std::vector<NoteEvent> bad_notes = notes;
+    bad_notes[0].amplitude = 1.5;
+    const DynamicsEstimator::Result bad = dynEstimate(audio, bad_notes, selection);
+    check(!bad.valid && !bad.error.empty() && bad.notes.empty(),
+          "an invalid note rejects the call without producing a proposal");
+}
+
+void testDynamicsSilenceAbstainsWithoutChangingNotes()
+{
+    const std::vector<float> audio = dynAudio(1.0);
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                                          dynNote(0.5, 0.8, 62, DYN_PROGRAM, 0.5)};
+
+    const DynamicsEstimator::Result result = dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 1.0});
+
+    check(result.valid && result.estimatedCount == 0 && result.unsupportedCount == 2,
+          "silent windows abstain instead of inventing accents");
+    check(sameNotes(result.notes, notes), "silent audio leaves every note unchanged");
+    check(result.outcomes[0].reason == DynamicsEstimator::Reason::Silent, "a silent window is reported as silent");
+}
+
+void testDynamicsStrengthZeroIsIdentity()
+{
+    std::vector<float> audio = dynAudio(1.0);
+    dynAddTone(audio, 0.0, 0.3, 0.2);
+    dynAddTone(audio, 0.5, 0.8, 0.9);
+
+    // Baselines deliberately outside the estimate range, including an existing muted note.
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.01),
+                                          dynNote(0.5, 0.8, 62, DYN_PROGRAM, 1.0),
+                                          dynNote(0.0, 0.3, 64, DYN_PROGRAM, 0.0)};
+
+    const DynamicsEstimator::Result result =
+        dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 1.0}, dynSettings(0.0));
+
+    check(result.valid && result.estimatedCount == 0 && result.unchangedCount == notes.size(),
+          "strength zero changes nothing and reports no estimates");
+    check(sameNotes(result.notes, notes), "strength zero is an exact identity, even outside the estimate range");
+    check(result.outcomes[0].reason == DynamicsEstimator::Reason::Disabled, "strength zero is reported as disabled");
+}
+
+void testDynamicsNormalizationIsSelectionIndependent()
+{
+    std::vector<float> audio = dynAudio(1.0);
+    dynAddTone(audio, 0.0, 0.3, 0.2);
+    dynAddTone(audio, 0.5, 0.8, 0.9);
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                                          dynNote(0.5, 0.8, 62, DYN_PROGRAM, 0.5)};
+
+    const DynamicsEstimator::Result quiet_only =
+        dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 0.4});
+    const DynamicsEstimator::Result full = dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 1.0});
+    const DynamicsEstimator::Result loud_only =
+        dynEstimate(audio, notes, RegionRetry::SourceInterval {0.45, 0.9});
+
+    check(juce::exactlyEqual(quiet_only.notes[0].amplitude, full.notes[0].amplitude),
+          "a quiet note gets the same velocity under a different selection");
+    check(juce::exactlyEqual(loud_only.notes[1].amplitude, full.notes[1].amplitude),
+          "a loud note gets the same velocity under a different selection");
+    check(full.estimatedCount == 2, "both notes are estimated under the full selection");
+}
+
+void testDynamicsLoudnessStepsMapToBoundsAndPreserveIdentity()
+{
+    std::vector<float> audio = dynAudio(1.0);
+    dynAddTone(audio, 0.0, 0.3, 0.2);
+    dynAddTone(audio, 0.5, 0.8, 0.9);
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                                          dynNote(0.5, 0.8, 62, DYN_PROGRAM, 0.5)};
+
+    const DynamicsEstimator::Result result =
+        dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 1.0}, dynSettings(1.0, 25, 115));
+
+    check(result.valid && result.estimatedCount == 2, "a clear loudness step estimates both notes");
+    check(dynVelocity(result.notes[0]) == 25, "the quietest cluster takes the minimum velocity");
+    check(dynVelocity(result.notes[1]) == 115, "the loudest cluster takes the maximum velocity");
+    check(result.notes.size() == notes.size(), "no notes are added or removed");
+
+    for (std::size_t i = 0; i < notes.size(); ++i) {
+        check(dynSameTimesPitchProgram(result.notes[i], notes[i]), "timing, pitch and group are preserved");
+        check(dynVelocity(result.notes[i]) >= 1, "an estimated sounding note keeps a positive velocity");
+    }
+}
+
+void testDynamicsBlendAndDeterminism()
+{
+    std::vector<float> audio = dynAudio(1.0);
+    dynAddTone(audio, 0.0, 0.3, 0.2);
+    dynAddTone(audio, 0.5, 0.8, 0.9);
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                                          dynNote(0.5, 0.8, 62, DYN_PROGRAM, 0.5)};
+    const DynamicsEstimator::Settings settings = dynSettings(0.5, 25, 115);
+
+    const DynamicsEstimator::Result first = dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 1.0}, settings);
+    const DynamicsEstimator::Result second = dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 1.0}, settings);
+
+    check(juce::exactlyEqual(first.notes[1].amplitude, second.notes[1].amplitude),
+          "recomputing from the baseline is deterministic");
+
+    const double estimate = 115.0 / 127.0;
+    const double expected = 0.5 + 0.5 * (estimate - 0.5);
+    check(std::abs(first.notes[1].amplitude - expected) < 1e-12,
+          "the candidate is the baseline blended toward the estimate");
+    check(std::abs(first.notes[1].amplitude - estimate) > 1e-3, "strength below one does not jump to the estimate");
+}
+
+void testDynamicsClippedAndNonFiniteWindowsAbstain()
+{
+    std::vector<float> audio = dynAudio(1.4);
+    dynAddTone(audio, 0.0, 0.3, 0.2);
+    dynAddTone(audio, 0.3, 0.6, 0.8);
+    dynAddTone(audio, 0.6, 0.9, 0.5);
+    dynAddTone(audio, 1.0, 1.3, 0.5);
+    audio[static_cast<std::size_t>(std::llround(0.65 * DYN_SR))] = 1.0f;
+    audio[static_cast<std::size_t>(std::llround(1.05 * DYN_SR))] = std::numeric_limits<float>::quiet_NaN();
+
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                                          dynNote(0.3, 0.6, 62, DYN_PROGRAM, 0.5),
+                                          dynNote(0.6, 0.9, 64, DYN_PROGRAM, 0.5),
+                                          dynNote(1.0, 1.3, 65, DYN_PROGRAM, 0.5)};
+
+    const DynamicsEstimator::Result result = dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 1.4});
+
+    check(result.valid, "clipped or non-finite samples do not invalidate the whole call");
+    check(!result.outcomes[2].changed && result.outcomes[2].reason == DynamicsEstimator::Reason::Clipped,
+          "a clipped window abstains");
+    check(!result.outcomes[3].changed && result.outcomes[3].reason == DynamicsEstimator::Reason::NonFinite,
+          "a non-finite sample abstains");
+    check(result.outcomes[0].changed && result.outcomes[1].changed,
+          "the remaining notes are still estimated from the intact population");
+    check(juce::exactlyEqual(result.notes[2].amplitude, 0.5) && juce::exactlyEqual(result.notes[3].amplitude, 0.5),
+          "abstained notes keep their exact baseline amplitude");
+}
+
+void testDynamicsChordSharesOneMeasurement()
+{
+    std::vector<float> audio = dynAudio(1.2);
+    dynAddTone(audio, 0.0, 0.3, 0.2);
+    dynAddTone(audio, 0.5, 1.0, 0.9);
+
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                                          dynNote(0.5, 1.0, 60, DYN_PROGRAM, 0.5),
+                                          dynNote(0.5, 1.0, 64, DYN_PROGRAM, 0.5),
+                                          dynNote(0.5, 1.0, 67, DYN_PROGRAM, 0.5)};
+
+    const DynamicsEstimator::Result result =
+        dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 1.2}, dynSettings(1.0, 20, 120));
+
+    check(result.groups.size() == 1 && result.groups[0].clusterCount == 2,
+          "the chord counts as one population cluster, not three");
+    check(juce::exactlyEqual(result.notes[1].amplitude, result.notes[2].amplitude)
+              && juce::exactlyEqual(result.notes[2].amplitude, result.notes[3].amplitude),
+          "chord voices sharing one envelope share one velocity");
+    check(dynVelocity(result.notes[1]) == 120 && dynVelocity(result.notes[0]) == 20,
+          "the shared chord evidence maps to the top of the range");
+}
+
+void testDynamicsUnsupportedOverlapsDrumsAndMutedNotesAbstain()
+{
+    std::vector<float> audio = dynAudio(2.0);
+    dynAddTone(audio, 0.0, 0.25, 0.2, 90.0);
+    dynAddTone(audio, 0.3, 0.55, 0.9, 110.0);
+    dynAddTone(audio, 1.0, 1.3, 0.5, 130.0);
+    dynAddTone(audio, 1.1, 1.4, 0.5, 170.0);
+    dynAddTone(audio, 1.6, 1.62, 0.9, 200.0);
+
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.25, 60, DYN_PROGRAM, 0.5),
+                                          dynNote(0.3, 0.55, 62, DYN_PROGRAM, 0.5),
+                                          dynNote(1.0, 1.3, 64, DYN_OTHER_PROGRAM, 0.5),
+                                          dynNote(1.1, 1.4, 66, 60, 0.5),
+                                          dynNote(1.6, 1.62, 40, msl::DRUM_PROGRAM, 0.5),
+                                          dynNote(0.0, 0.25, 65, DYN_PROGRAM, 0.0)};
+
+    const DynamicsEstimator::Result result = dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 2.0});
+
+    check(result.outcomes[0].changed && dynVelocity(result.notes[0]) == 20, "the quiet melodic note is estimated");
+    check(result.outcomes[1].changed && dynVelocity(result.notes[1]) == 120, "the loud melodic note is estimated");
+    check(!result.outcomes[2].changed && result.outcomes[2].reason == DynamicsEstimator::Reason::OverlappingInstruments
+              && !result.outcomes[3].changed
+              && result.outcomes[3].reason == DynamicsEstimator::Reason::OverlappingInstruments,
+          "two overlapping instruments abstain rather than split one envelope");
+    check(!result.outcomes[4].changed && result.outcomes[4].reason == DynamicsEstimator::Reason::UnsupportedGroup,
+          "a drum hit is left unchanged");
+    check(!result.outcomes[5].changed && result.outcomes[5].reason == DynamicsEstimator::Reason::ZeroAmplitude
+              && juce::exactlyEqual(result.notes[5].amplitude, 0.0),
+          "an existing muted note is preserved exactly");
+}
+
+void testDynamicsVeryShortNoteAbstains()
+{
+    std::vector<float> audio = dynAudio(1.2);
+    dynAddTone(audio, 0.0, 0.3, 0.2);
+    dynAddTone(audio, 0.4, 0.7, 0.9);
+    dynAddTone(audio, 1.0, 1.0005, 0.5);
+
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                                          dynNote(0.4, 0.7, 62, DYN_PROGRAM, 0.5),
+                                          dynNote(1.0, 1.0005, 64, DYN_PROGRAM, 0.5)};
+
+    const DynamicsEstimator::Result result = dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 1.2});
+
+    check(result.outcomes[2].reason == DynamicsEstimator::Reason::TooShort, "a note too short to measure abstains");
+    check(result.outcomes[0].changed && result.outcomes[1].changed, "the measurable notes are still estimated");
+}
+
+// 5D -- a synthetic full-mix sweep. Several instruments and a kit share one audio buffer and the
+// estimator never separates sources, so the sweep asserts only what the design promises: identity
+// preservation, bounded estimates and honest abstention where attribution is unsupported.
+namespace
+{
+struct DynMixture {
+    const char* name;
+    std::vector<float> audio;
+    std::vector<NoteEvent> notes;
+    RegionRetry::SourceInterval selection;
+};
+
+bool dynInsideSelection(const NoteEvent& inNote, const RegionRetry::SourceInterval& inSelection)
+{
+    return inNote.startTime >= inSelection.start && inNote.endTime <= inSelection.end;
+}
+
+bool dynOverlaps(const NoteEvent& inA, const NoteEvent& inB)
+{
+    return inA.startTime < inB.endTime && inB.startTime < inA.endTime;
+}
+
+std::vector<DynMixture> dynFullMixSweep()
+{
+    std::vector<DynMixture> mixtures;
+
+    // Solo melodic steps: a clear two-cluster spread, both notes estimated.
+    {
+        std::vector<float> audio = dynAudio(1.0);
+        dynAddTone(audio, 0.0, 0.3, 0.2);
+        dynAddTone(audio, 0.5, 0.8, 0.9);
+        mixtures.push_back({"solo",
+                            std::move(audio),
+                            {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5), dynNote(0.5, 0.8, 62, DYN_PROGRAM, 0.5)},
+                            {0.0, 1.0}});
+    }
+
+    // A chord plus an isolated quiet note: the chord shares one measurement.
+    {
+        std::vector<float> audio = dynAudio(1.2);
+        dynAddTone(audio, 0.0, 0.3, 0.2);
+        dynAddTone(audio, 0.5, 1.0, 0.9);
+        mixtures.push_back({"chord",
+                            std::move(audio),
+                            {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                             dynNote(0.5, 1.0, 62, DYN_PROGRAM, 0.5),
+                             dynNote(0.5, 1.0, 65, DYN_PROGRAM, 0.5),
+                             dynNote(0.5, 1.0, 69, DYN_PROGRAM, 0.5)},
+                            {0.0, 1.2}});
+    }
+
+    // Two instruments overlapping: the shared envelope is unsupported, both abstain.
+    {
+        std::vector<float> audio = dynAudio(1.2);
+        dynAddTone(audio, 0.0, 0.3, 0.2);
+        dynAddTone(audio, 0.5, 1.0, 0.9);
+        mixtures.push_back({"cross-instrument",
+                            std::move(audio),
+                            {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                             dynNote(0.5, 0.9, 62, DYN_PROGRAM, 0.5),
+                             dynNote(0.6, 1.0, 67, DYN_OTHER_PROGRAM, 0.5)},
+                            {0.0, 1.2}});
+    }
+
+    // A full kit: drums share the mix but carry no melodic evidence.
+    {
+        std::vector<float> audio = dynAudio(1.2);
+        dynAddTone(audio, 0.0, 0.3, 0.2);
+        dynAddTone(audio, 0.5, 1.0, 0.9);
+        mixtures.push_back({"full-kit",
+                            std::move(audio),
+                            {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                             dynNote(0.5, 0.9, 62, DYN_PROGRAM, 0.5),
+                             dynNote(0.6, 0.8, 38, msl::DRUM_PROGRAM, 0.5),
+                             dynNote(0.6, 0.8, 42, msl::DRUM_PROGRAM, 0.5)},
+                            {0.0, 1.2}});
+    }
+
+    // A dense mix: piano, guitar and bass overlap, so only the standalone piano parts carry evidence.
+    {
+        std::vector<float> audio = dynAudio(2.0);
+        dynAddTone(audio, 0.0, 0.3, 0.15, 90.0);
+        dynAddTone(audio, 0.5, 0.9, 0.80, 110.0);
+        dynAddTone(audio, 1.0, 1.6, 0.50, 130.0);
+        dynAddTone(audio, 1.0, 1.6, 0.40, 160.0);
+        dynAddTone(audio, 1.1, 1.5, 0.30, 200.0);
+        mixtures.push_back({"dense-mix",
+                            std::move(audio),
+                            {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                             dynNote(0.5, 0.9, 62, DYN_PROGRAM, 0.5),
+                             dynNote(1.0, 1.6, 64, DYN_PROGRAM, 0.5),
+                             dynNote(1.05, 1.55, 67, DYN_OTHER_PROGRAM, 0.5),
+                             dynNote(1.1, 1.5, 45, 33, 0.5),
+                             dynNote(1.2, 1.4, 38, msl::DRUM_PROGRAM, 0.5)},
+                            {0.0, 2.0}});
+    }
+
+    return mixtures;
+}
+} // namespace
+
+namespace
+{
+void testDynamicsFullMixSweepPreservesAndAbstains()
+{
+    const std::vector<DynMixture> mixtures = dynFullMixSweep();
+    check(mixtures.size() >= 5, "the full-mix sweep covers several mixtures");
+
+    for (const DynMixture& mixture: mixtures) {
+        const std::string label = std::string(mixture.name) + ": ";
+        const DynamicsEstimator::Result result = dynEstimate(mixture.audio, mixture.notes, mixture.selection);
+        const DynamicsEstimator::Result again = dynEstimate(mixture.audio, mixture.notes, mixture.selection);
+
+        check(result.valid, label + "the estimate runs");
+
+        if (!result.valid) {
+            continue;
+        }
+
+        check(result.notes.size() == mixture.notes.size(), label + "the note count is preserved");
+        check(result.estimatedCount + result.unchangedCount + result.unsupportedCount == mixture.notes.size(),
+              label + "every note lands in exactly one outcome bucket");
+
+        for (std::size_t index = 0; index < mixture.notes.size(); ++index) {
+            const NoteEvent& before = mixture.notes[index];
+            const NoteEvent& after = result.notes[index];
+            const DynamicsEstimator::NoteOutcome& outcome = result.outcomes[index];
+
+            check(dynSameTimesPitchProgram(after, before), label + "timing, pitch and instrument are preserved");
+            check(juce::exactlyEqual(after.amplitude, again.notes[index].amplitude),
+                  label + "the estimate is deterministic");
+
+            if (after.isDrum()) {
+                check(!outcome.changed && juce::exactlyEqual(after.amplitude, before.amplitude),
+                      label + "a drum keeps its velocity");
+                continue;
+            }
+
+            if (!outcome.changed) {
+                check(juce::exactlyEqual(after.amplitude, before.amplitude),
+                      label + "an unchanged note keeps its exact velocity");
+            } else {
+                check(dynVelocity(after) >= 20 && dynVelocity(after) <= 120,
+                      label + "an estimate stays inside the bounds");
+            }
+
+            // The only attribution rule the design promises: inside the selection, a melodic note
+            // that shares a cluster with a different instrument abstains rather than claim the mix.
+            if (dynInsideSelection(before, mixture.selection)) {
+                for (const NoteEvent& other: mixture.notes) {
+                    if (other.program != before.program && !other.isDrum()
+                        && DynamicsEstimator::velocityFromAmplitude(other.amplitude) > 0
+                        && dynOverlaps(other, before)) {
+                        check(!outcome.changed && outcome.reason == DynamicsEstimator::Reason::OverlappingInstruments,
+                              label + "an overlapping different instrument abstains");
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (std::size_t index = 0; index < mixture.notes.size(); ++index) {
+            if (mixture.notes[index].isDrum() && dynInsideSelection(mixture.notes[index], mixture.selection)) {
+                check(!result.outcomes[index].changed, label + "a drum in the selection is never estimated");
+            }
+        }
+    }
+}
+
+void testDynamicsFullMixAttributionAbstains()
+{
+    std::vector<float> audio = dynAudio(2.0);
+    dynAddTone(audio, 0.0, 0.3, 0.15, 90.0);
+    dynAddTone(audio, 0.5, 0.9, 0.80, 110.0);
+    dynAddTone(audio, 1.0, 1.6, 0.50, 130.0);
+    dynAddTone(audio, 1.0, 1.6, 0.40, 160.0);
+    dynAddTone(audio, 1.1, 1.5, 0.30, 200.0);
+
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.3, 60, DYN_PROGRAM, 0.5),
+                                          dynNote(0.5, 0.9, 62, DYN_PROGRAM, 0.5),
+                                          dynNote(1.0, 1.6, 64, DYN_PROGRAM, 0.5),
+                                          dynNote(1.05, 1.55, 67, DYN_OTHER_PROGRAM, 0.5),
+                                          dynNote(1.1, 1.5, 45, 33, 0.5),
+                                          dynNote(1.2, 1.4, 38, msl::DRUM_PROGRAM, 0.5)};
+
+    const DynamicsEstimator::Result result = dynEstimate(audio, notes, RegionRetry::SourceInterval {0.0, 2.0});
+
+    check(result.valid && result.estimatedCount == 2 && result.unsupportedCount == 4 && result.unchangedCount == 0,
+          "a dense mix estimates only the standalone parts");
+    check(result.outcomes[0].changed && result.outcomes[1].changed, "the two standalone notes are estimated");
+    check(dynVelocity(result.notes[0]) == 20 && dynVelocity(result.notes[1]) == 120,
+          "the standalone spread still maps to the full range");
+    check(!result.outcomes[2].changed && result.outcomes[2].reason == DynamicsEstimator::Reason::OverlappingInstruments
+              && !result.outcomes[3].changed
+              && result.outcomes[3].reason == DynamicsEstimator::Reason::OverlappingInstruments
+              && !result.outcomes[4].changed
+              && result.outcomes[4].reason == DynamicsEstimator::Reason::OverlappingInstruments,
+          "three overlapping instruments abstain rather than split one envelope");
+    check(!result.outcomes[5].changed && result.outcomes[5].reason == DynamicsEstimator::Reason::UnsupportedGroup,
+          "the drum in the mix is unsupported");
+
+    for (const int index: {2, 3, 4, 5}) {
+        check(juce::exactlyEqual(result.notes[static_cast<std::size_t>(index)].amplitude, 0.5),
+              "an abstained note keeps its exact baseline");
+    }
+}
+} // namespace
+
+void testAmplitudePersistencePreservesZeroAndFullVelocity()
+{
+    // The five-field snapshot is the amplitude-bearing store the manager writes beside NOTES.
+    const std::vector<NoteEvent> notes = {dynNote(0.0, 0.5, 60, 0, 0.0), dynNote(0.25, 0.75, 61, 33, 1.0)};
+    const std::optional<std::vector<NoteEvent>> parsed =
+        RegionRetryState::parseNotes(RegionRetryState::notesToJson(notes), 10.0);
+
+    check(parsed.has_value() && sameNotes(*parsed, notes),
+          "zero and full amplitude survive the amplitude-bearing snapshot round-trip");
+    check(!RegionRetryState::parseNotes("[[0,1,60,0,1.5]]", 10.0).has_value(), "an amplitude above one is rejected");
+    check(!RegionRetryState::parseNotes("[[0,1,60,0,-0.25]]", 10.0).has_value(), "a negative amplitude is rejected");
+
+    // What an older reader without the extension loads: the established fixed default, velocity 100.
+    check(juce::exactlyEqual(FIXED_NOTE_AMPLITUDE, 100.0 / 127.0), "the fixed default amplitude is unchanged");
+    check(DynamicsEstimator::velocityFromAmplitude(FIXED_NOTE_AMPLITUDE) == 100,
+          "the fixed default still rounds to MIDI velocity 100");
+}
+} // namespace
 
 int main(int argc, char** argv)
 {
@@ -3420,6 +4169,31 @@ int main(int argc, char** argv)
     testRetryControllerStaleCompletionIsIgnored();
     testRetryControllerRejectsInvalidJobsAndCandidates();
     testExportedMidiAfterRetryKeepsProtectedNotesAndTiming();
+
+    testTimingRefinementDisabledIsIdentity();
+    testTimingRefinementRejectsInvalidParameters();
+    testTimingRefinementMovesALateOnset();
+    testTimingRefinementLeavesAnAlignedOnsetAlone();
+    testTimingRefinementAbstainsWithoutEvidence();
+    testTimingRefinementAbstainsBeyondTheDisplacement();
+    testTimingRefinementAbstainsBetweenTwoAttacks();
+    testTimingRefinementLeavesIneligibleNotesUntouched();
+    testTimingRefinementPreservesRepeatedAttacks();
+    testTimingRefinementIsDeterministic();
+
+    testDynamicsValidationRejectsBadInput();
+    testDynamicsSilenceAbstainsWithoutChangingNotes();
+    testDynamicsStrengthZeroIsIdentity();
+    testDynamicsNormalizationIsSelectionIndependent();
+    testDynamicsLoudnessStepsMapToBoundsAndPreserveIdentity();
+    testDynamicsBlendAndDeterminism();
+    testDynamicsClippedAndNonFiniteWindowsAbstain();
+    testDynamicsChordSharesOneMeasurement();
+    testDynamicsUnsupportedOverlapsDrumsAndMutedNotesAbstain();
+    testDynamicsVeryShortNoteAbstains();
+    testDynamicsFullMixSweepPreservesAndAbstains();
+    testDynamicsFullMixAttributionAbstains();
+    testAmplitudePersistencePreservesZeroAndFullVelocity();
 
     if (gFailures > 0) {
         std::printf("%d check(s) failed\n", gFailures);

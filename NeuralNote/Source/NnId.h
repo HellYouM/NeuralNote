@@ -88,6 +88,12 @@ inline static Identifier TranscriptionModelSizeId = "MODEL_SIZE";
 // the microsecond.
 inline static Identifier TranscriptionNotesId = "NOTES";
 
+// The same notes with an explicit fifth amplitude field, [onset_sec, offset_sec, pitch, program,
+// amplitude], written alongside NOTES whenever an operation leaves notes at a velocity other than
+// the fixed default. Optional and additive: a reader that knows only NOTES still loads the
+// transcription at the fixed default, which is why the format version does not change.
+inline static Identifier TranscriptionNotesAmplitudeId = "NOTES_AMPLITUDE";
+
 // Seconds of audio the notes cover, from the start.
 inline static Identifier FinalizedThroughId = "FINALIZED_THROUGH";
 

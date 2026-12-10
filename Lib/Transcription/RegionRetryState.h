@@ -40,6 +40,25 @@ struct Provenance {
     std::string profileLabel;
     std::string sourceName;
     std::string codeVersion;
+
+    // Which of the selected-passage operations produced the accepted result. "model-retry" (the
+    // default, and what an old session without this field is), "timing-onset" or "dynamics". Each
+    // operation's parameters below are only meaningful for that operation and default to zero.
+    std::string operation = "model-retry";
+    int algorithmVersion = 0;
+    double maxDisplacementSeconds = 0.0;
+    double minConfidence = 0.0;
+    std::size_t timingChangedCount = 0;
+
+    // How much of the selected velocity estimate was blended in, and the bounds it mapped onto.
+    int estimatorVersion = 0;
+    double strength = 0.0;
+    int minVelocity = 0;
+    int maxVelocity = 0;
+    std::size_t estimatedCount = 0;
+    std::size_t unchangedCount = 0;
+    std::size_t unsupportedCount = 0;
+
     std::size_t protectedCount = 0;
     std::size_t removedCount = 0;
     std::size_t insertedCount = 0;

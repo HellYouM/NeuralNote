@@ -11,8 +11,10 @@
 
 #include <JuceHeader.h>
 
+#include "DynamicsEstimator.h"
 #include "NnFlatButton.h"
 #include "RegionRetry.h"
+#include "TimingRefinement.h"
 
 class NeuralNoteAudioProcessor;
 
@@ -70,7 +72,23 @@ private:
 
     void _showGroupsMenu();
 
+    void _showDisplacementMenu();
+
+    void _showStrengthMenu();
+
+    void _showMinVelocityMenu();
+
+    void _showMaxVelocityMenu();
+
     juce::String _groupsLabel() const;
+
+    juce::String _displacementLabel() const;
+
+    juce::String _strengthLabel() const;
+
+    juce::String _minVelocityLabel() const;
+
+    juce::String _maxVelocityLabel() const;
 
     void _initialiseGroups();
 
@@ -82,6 +100,12 @@ private:
     juce::TextEditor mEndField;
 
     NnFlatButton mGroupsButton;
+    NnFlatButton mTimingButton;
+    NnFlatButton mDynamicsButton;
+    NnFlatButton mDisplacementButton;
+    NnFlatButton mStrengthButton;
+    NnFlatButton mMinVelocityButton;
+    NnFlatButton mMaxVelocityButton;
     NnFlatButton mRetryButton;
     NnFlatButton mCancelButton;
     NnFlatButton mCurrentButton;
@@ -98,6 +122,18 @@ private:
     bool mGroupsInitialised = false;
     bool mSyncingSelection = false;
     bool mAwaitingEmptyConfirmation = false;
+
+    // Timing refinement is opt-in per session and never persisted, so a recalled profile cannot
+    // switch it on. Off means the strip behaves exactly as the model retry it always was.
+    bool mTimingMode = false;
+    double mDisplacementSeconds = TimingRefinement::DEFAULT_MAX_DISPLACEMENT_SECONDS;
+
+    // Dynamics estimation is likewise opt-in per session and never persisted.
+    bool mDynamicsMode = false;
+    double mStrength = 1.0;
+    int mMinVelocity = 20;
+    int mMaxVelocity = 120;
+
     double mProgress = 0.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(RegionRetryPanel)

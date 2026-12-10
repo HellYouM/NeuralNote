@@ -86,6 +86,28 @@ std::optional<std::vector<NoteEvent>> parseNotes(const String& inJson, double in
     return notes;
 }
 
+/**
+ * Whether two reads of the same notes agree on everything but amplitude. The amplitude-bearing
+ * extension is trusted only when it still describes the legacy notes, so a stale or unrelated blob
+ * cannot silently replace a valid transcription with a different velocity result.
+ */
+bool sameNoteIdentity(const std::vector<NoteEvent>& inA, const std::vector<NoteEvent>& inB)
+{
+    if (inA.size() != inB.size()) {
+        return false;
+    }
+
+    for (std::size_t i = 0; i < inA.size(); ++i) {
+        if (inA[i].pitch != inB[i].pitch || inA[i].program != inB[i].program
+            || !juce::exactlyEqual(inA[i].startTime, inB[i].startTime)
+            || !juce::exactlyEqual(inA[i].endTime, inB[i].endTime)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 String notesToJson(const std::vector<NoteEvent>& inNotes)
 {
     Array<var> entries;
@@ -471,6 +493,11 @@ bool TranscriptionManager::startRegionRetry(const RegionRetry::SourceInterval& i
 
     mRetryModelSize = model_size;
     mRetryDeviceLabel = deviceLabel(device);
+    mRetryOperation = RetryOperation::ModelRetry;
+    mTimingProposal = {};
+    mPendingTimingProposal.reset();
+    mDynamicsResult = {};
+    mPendingDynamicsResult.reset();
     mRetryComposition = {};
     mRetryCompositionReady = false;
 
@@ -548,6 +575,380 @@ bool TranscriptionManager::startRegionRetry(const RegionRetry::SourceInterval& i
     return true;
 }
 
+bool TranscriptionManager::startTimingRefinement(const RegionRetry::SourceInterval& inSelection,
+                                                 double inContextSeconds,
+                                                 const TimingRefinement::Parameters& inParameters,
+                                                 std::string* outError)
+{
+    jassert(MessageManager::getInstance()->isThisTheMessageThread());
+
+    if (outError) {
+        outError->clear();
+    }
+
+    const auto fail = [outError](const std::string& inMessage) {
+        if (outError) {
+            *outError = inMessage;
+        }
+        return false;
+    };
+
+    std::string parameter_error;
+
+    if (!TimingRefinement::areValidParameters(inParameters, &parameter_error)) {
+        return fail(parameter_error);
+    }
+
+    // Off by default and only ever reached with an explicit, enabled request: a recalled profile
+    // must never switch timing correction on by itself.
+    if (!inParameters.enabled) {
+        return fail("Timing refinement is disabled.");
+    }
+
+    if (mProcessor->getState() != PopulatedAudioAndMidiRegions) {
+        return fail("A finished transcription is required before refining timing.");
+    }
+
+    if (mJobActive.load()) {
+        return fail("Wait for the current transcription to stop before refining timing.");
+    }
+
+    if (mResetEngineAfterRetry) {
+        return fail("The previous retry is still stopping.");
+    }
+
+    if (mRetryController.isRunning() || mRetryController.isReviewing()) {
+        return fail("A retry is already in progress.");
+    }
+
+    if (mRetryController.isWorkerActive()) {
+        return fail("The previous retry is still stopping.");
+    }
+
+    auto* source = mProcessor->getSourceAudioManager();
+    const double duration = source->getAudioSampleDuration();
+    const RegionRetry::CropPlan crop =
+        RegionRetry::planCrop(inSelection, inContextSeconds, TRANSCRIPTION_SAMPLE_RATE, source->getNumSamplesDownAcquired());
+
+    if (!crop.valid) {
+        return fail(crop.error);
+    }
+
+    if (crop.effectiveContext.end > duration + 1e-9) {
+        return fail("The retry range extends past the end of the audio.");
+    }
+
+    auto crop_audio =
+        std::make_shared<AudioBuffer<float>>(source->createDownsampledCrop(crop.firstSample, crop.numSamples));
+
+    if (crop_audio->getNumSamples() != crop.numSamples) {
+        return fail("The selected audio could not be copied for the refinement.");
+    }
+
+    // The baseline in crop-local time, limited to what the analysis buffer actually covers. A note
+    // outside the context can be neither eligible nor a same-pitch neighbour of an eligible one, so
+    // dropping it changes nothing and bounds the neighbour scan.
+    auto baseline_local = std::make_shared<std::vector<NoteEvent>>();
+    const std::vector<NoteEvent>& working = mRetryHistory.getWorking();
+    baseline_local->reserve(working.size());
+
+    for (const NoteEvent& note: working) {
+        if (note.endTime < crop.effectiveContext.start || note.startTime > crop.effectiveContext.end) {
+            continue;
+        }
+
+        NoteEvent local = note;
+        local.startTime = note.startTime - crop.originSeconds;
+        local.endTime = note.endTime - crop.originSeconds;
+        baseline_local->push_back(local);
+    }
+
+    const InstrumentPresetSettings::Settings settings =
+        InstrumentPresetState::getSettings(mProcessor->getValueTree());
+    // Conditioning does not shape a timing correction, but the operation is recorded with the
+    // instruments the arrangement had, so the accepted result still names them.
+    std::vector<msl::InstrumentGroup> groups = InstrumentSelection::get(mProcessor->getValueTree());
+    std::sort(groups.begin(), groups.end());
+    groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
+    const std::string profile_label =
+        settings.profileLabel.empty() ? settings.presetId : settings.profileLabel;
+    const ComputeDeviceChoice device = NnGlobalSettings::getComputeDevice();
+
+    mRetryModelSize = mTranscriptionModelSize.value_or(DEFAULT_MODEL_SIZE);
+    mRetryDeviceLabel = deviceLabel(device);
+    mRetryOperation = RetryOperation::TimingRefinement;
+    mTimingProposal = {};
+    mPendingTimingProposal.reset();
+    auto pending_proposal = std::make_shared<TimingRefinement::Proposal>();
+    mPendingTimingProposal = pending_proposal;
+    mDynamicsResult = {};
+    mPendingDynamicsResult.reset();
+    mRetryComposition = {};
+    mRetryCompositionReady = false;
+
+    mRetryController.setRunner(
+        [this, crop_audio, baseline_local, pending_proposal, inParameters](const RegionRetry::CropPlan& inCrop,
+                                                                          const InstrumentPresetSettings::Settings&,
+                                                                          const std::vector<msl::InstrumentGroup>&,
+                                                                          const std::atomic<bool>& inCancel,
+                                                                          std::vector<NoteEvent>& outNotes,
+                                                                          std::string& outRunError) {
+            using RunStatus = RegionRetryController::RunStatus;
+
+            if (inCancel.load()) {
+                return RunStatus::Cancelled;
+            }
+
+            const RegionRetry::SourceInterval local_selection {inCrop.selection.start - inCrop.originSeconds,
+                                                               inCrop.selection.end - inCrop.originSeconds};
+
+            TimingRefinement::Proposal proposal = TimingRefinement::refine(crop_audio->getReadPointer(0),
+                                                                           crop_audio->getNumSamples(),
+                                                                           TRANSCRIPTION_SAMPLE_RATE,
+                                                                           local_selection,
+                                                                           *baseline_local,
+                                                                           inParameters);
+
+            if (inCancel.load()) {
+                return RunStatus::Cancelled;
+            }
+
+            if (!proposal.valid) {
+                outRunError = proposal.error.empty()
+                    ? "The timing refinement could not run on the selected passage."
+                    : proposal.error;
+                return RunStatus::Failed;
+            }
+
+            // Publish the notes the controller validates, and the richer proposal the message
+            // thread reads back for the review counts and provenance. Both are written before the
+            // runner returns, i.e. before the controller makes the candidate visible.
+            outNotes = proposal.notes;
+            {
+                const std::lock_guard<std::mutex> lock(mTimingProposalMutex);
+                *pending_proposal = proposal;
+            }
+
+            return RunStatus::Succeeded;
+        });
+
+    // No inference to interrupt; the runner checks the cancel flag itself. Progress is instantaneous.
+    mRetryController.setCanceller([] {});
+    mRetryController.setProgressProvider([] { return 1.0; });
+
+    std::string start_error;
+
+    if (!mRetryController.start(crop,
+                                settings,
+                                groups,
+                                profile_label,
+                                mRetryHistory.getRevision(),
+                                source->getSourceGeneration(),
+                                &start_error)) {
+        mRetryOperation = RetryOperation::ModelRetry;
+        return fail(start_error);
+    }
+
+    mRetryPending.store(true);
+
+    _updateSavedTranscription();
+
+    NnLogger::write(NnLogger::Level::Info,
+                    "TranscriptionManager: timing refinement started: [" + String(crop.selection.start, 3) + ", "
+                        + String(crop.selection.end, 3) + "] s, displacement capped at "
+                        + String(inParameters.maxDisplacementSeconds, 3) + " s");
+
+    return true;
+}
+
+bool TranscriptionManager::startDynamics(const RegionRetry::SourceInterval& inSelection,
+                                         const DynamicsEstimator::Settings& inSettings,
+                                         std::string* outError)
+{
+    jassert(MessageManager::getInstance()->isThisTheMessageThread());
+
+    if (outError) {
+        outError->clear();
+    }
+
+    const auto fail = [outError](const std::string& inMessage) {
+        if (outError) {
+            *outError = inMessage;
+        }
+        return false;
+    };
+
+    std::string settings_error;
+
+    if (!DynamicsEstimator::areValidSettings(inSettings, &settings_error)) {
+        return fail(settings_error);
+    }
+
+    if (mProcessor->getState() != PopulatedAudioAndMidiRegions) {
+        return fail("A finished transcription is required before estimating dynamics.");
+    }
+
+    if (mJobActive.load()) {
+        return fail("Wait for the current transcription to stop before estimating dynamics.");
+    }
+
+    if (mResetEngineAfterRetry) {
+        return fail("The previous retry is still stopping.");
+    }
+
+    if (mRetryController.isRunning() || mRetryController.isReviewing()) {
+        return fail("A retry is already in progress.");
+    }
+
+    if (mRetryController.isWorkerActive()) {
+        return fail("The previous retry is still stopping.");
+    }
+
+    auto* source = mProcessor->getSourceAudioManager();
+    const double duration = source->getAudioSampleDuration();
+    const RegionRetry::CropPlan crop = RegionRetry::planCrop(
+        inSelection, RegionRetry::DEFAULT_CONTEXT_SECONDS, TRANSCRIPTION_SAMPLE_RATE, source->getNumSamplesDownAcquired());
+
+    if (!crop.valid) {
+        return fail(crop.error);
+    }
+
+    if (crop.effectiveContext.end > duration + 1e-9) {
+        return fail("The retry range extends past the end of the audio.");
+    }
+
+    // The estimate normalizes every instrument against the whole accepted arrangement, so it reads
+    // the whole downsampled audio, not the passage crop. Only the selection's velocities change: the
+    // candidate is composed against the passage crop, so every note outside it is protected.
+    auto whole_audio = std::make_shared<AudioBuffer<float>>(
+        source->createDownsampledCrop(0, source->getNumSamplesDownAcquired()));
+
+    if (whole_audio->getNumSamples() != source->getNumSamplesDownAcquired()) {
+        return fail("The audio could not be copied for the dynamics estimate.");
+    }
+
+    // The estimator works in source time from an origin-zero view; the controller composes against
+    // the passage crop, whose origin is where planCrop placed it. The runner converts the proposal
+    // back to crop-local time, so the controller offsets it back exactly once, as for a model retry.
+    auto baseline_source = std::make_shared<std::vector<NoteEvent>>(mRetryHistory.getWorking());
+    auto pending_result = std::make_shared<DynamicsEstimator::Result>();
+
+    const InstrumentPresetSettings::Settings settings =
+        InstrumentPresetState::getSettings(mProcessor->getValueTree());
+    // Conditioning does not shape a velocity estimate, but the operation is recorded with the
+    // instruments the arrangement had, so the accepted result still names them.
+    std::vector<msl::InstrumentGroup> groups = InstrumentSelection::get(mProcessor->getValueTree());
+    std::sort(groups.begin(), groups.end());
+    groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
+    const std::string profile_label =
+        settings.profileLabel.empty() ? settings.presetId : settings.profileLabel;
+    const ComputeDeviceChoice device = NnGlobalSettings::getComputeDevice();
+
+    mRetryModelSize = mTranscriptionModelSize.value_or(DEFAULT_MODEL_SIZE);
+    mRetryDeviceLabel = deviceLabel(device);
+    mRetryOperation = RetryOperation::Dynamics;
+    mTimingProposal = {};
+    mPendingTimingProposal.reset();
+    mDynamicsResult = {};
+    mDynamicsSettings = inSettings;
+    mPendingDynamicsResult = pending_result;
+    mRetryComposition = {};
+    mRetryCompositionReady = false;
+
+    mRetryController.setRunner(
+        [this, whole_audio, baseline_source, inSettings, pending_result](
+            const RegionRetry::CropPlan& inCrop,
+            const InstrumentPresetSettings::Settings&,
+            const std::vector<msl::InstrumentGroup>&,
+            const std::atomic<bool>& inCancel,
+            std::vector<NoteEvent>& outNotes,
+            std::string& outRunError) {
+            using RunStatus = RegionRetryController::RunStatus;
+
+            if (inCancel.load()) {
+                return RunStatus::Cancelled;
+            }
+
+            const std::span<const float> samples(whole_audio->getReadPointer(0),
+                                                 static_cast<std::size_t>(whole_audio->getNumSamples()));
+
+            const DynamicsEstimator::Result result =
+                DynamicsEstimator::estimate(inSettings,
+                                            {samples, TRANSCRIPTION_SAMPLE_RATE, 0.0},
+                                            *baseline_source,
+                                            inCrop.selection);
+
+            if (inCancel.load()) {
+                return RunStatus::Cancelled;
+            }
+
+            if (!result.valid) {
+                outRunError = result.error.empty()
+                    ? "The dynamics estimate could not run on the selected passage."
+                    : result.error;
+                return RunStatus::Failed;
+            }
+
+            // Every eligible baseline note must have a candidate, or composition would drop it. The
+            // eligibility test mirrors RegionRetry::isEligibleForReplacement: a boundary-crossing note
+            // is not eligible, stays protected, and is left out here.
+            outNotes.clear();
+            outNotes.reserve(result.notes.size());
+
+            for (const NoteEvent& note: result.notes) {
+                if (note.startTime < inCrop.selection.start || note.startTime >= inCrop.selection.end
+                    || note.endTime > inCrop.selection.end) {
+                    continue;
+                }
+
+                NoteEvent local = note;
+                local.startTime = note.startTime - inCrop.originSeconds;
+                local.endTime = note.endTime - inCrop.originSeconds;
+                outNotes.push_back(local);
+            }
+
+            if (inCancel.load()) {
+                return RunStatus::Cancelled;
+            }
+
+            {
+                const std::lock_guard<std::mutex> lock(mDynamicsResultMutex);
+                *pending_result = result;
+            }
+
+            return RunStatus::Succeeded;
+        });
+
+    // No inference to interrupt; the runner checks the cancel flag itself. Progress is instantaneous.
+    mRetryController.setCanceller([] {});
+    mRetryController.setProgressProvider([] { return 1.0; });
+
+    std::string start_error;
+
+    if (!mRetryController.start(crop,
+                                settings,
+                                groups,
+                                profile_label,
+                                mRetryHistory.getRevision(),
+                                source->getSourceGeneration(),
+                                &start_error)) {
+        mRetryOperation = RetryOperation::ModelRetry;
+        mPendingDynamicsResult.reset();
+        return fail(start_error);
+    }
+
+    mRetryPending.store(true);
+
+    _updateSavedTranscription();
+
+    NnLogger::write(NnLogger::Level::Info,
+                    "TranscriptionManager: dynamics estimate started: [" + String(crop.selection.start, 3) + ", "
+                        + String(crop.selection.end, 3) + "] s, strength " + String(inSettings.strength, 2)
+                        + ", velocities " + String(inSettings.minVelocity) + ".." + String(inSettings.maxVelocity));
+
+    return true;
+}
+
 void TranscriptionManager::cancelRegionRetry()
 {
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
@@ -559,6 +960,10 @@ void TranscriptionManager::cancelRegionRetry()
     mRetryController.cancel();
     mRetryComposition = {};
     mRetryCompositionReady = false;
+    mTimingProposal = {};
+    mPendingTimingProposal.reset();
+    mDynamicsResult = {};
+    mPendingDynamicsResult.reset();
     _stopRetryPreview(true);
     mRetryPending.store(mRetryController.isWorkerActive());
 }
@@ -574,6 +979,10 @@ void TranscriptionManager::rejectRegionRetry()
     mRetryController.reject();
     mRetryComposition = {};
     mRetryCompositionReady = false;
+    mTimingProposal = {};
+    mPendingTimingProposal.reset();
+    mDynamicsResult = {};
+    mPendingDynamicsResult.reset();
     _stopRetryPreview(true);
     mRetryPending.store(false);
 }
@@ -645,6 +1054,28 @@ bool TranscriptionManager::acceptRegionRetry(bool inConfirmEmptyRemoval, std::st
     provenance.profileLabel = mRetryController.getProfileLabel();
     provenance.sourceName = mProcessor->getSourceAudioManager()->getDroppedFilename().toStdString();
     provenance.codeVersion = ProjectInfo::versionString;
+
+    if (mRetryOperation == RetryOperation::TimingRefinement) {
+        provenance.operation = "timing-onset";
+        provenance.modelSize.clear();
+        provenance.device = "timing";
+        provenance.algorithmVersion = mTimingProposal.algorithmVersion;
+        provenance.maxDisplacementSeconds = mTimingProposal.parameters.maxDisplacementSeconds;
+        provenance.minConfidence = mTimingProposal.parameters.minConfidence;
+        provenance.timingChangedCount = mTimingProposal.changedCount;
+    } else if (mRetryOperation == RetryOperation::Dynamics) {
+        provenance.operation = "dynamics";
+        provenance.modelSize.clear();
+        provenance.device = "dynamics";
+        provenance.estimatorVersion = DynamicsEstimator::ESTIMATOR_VERSION;
+        provenance.strength = mDynamicsSettings.strength;
+        provenance.minVelocity = mDynamicsSettings.minVelocity;
+        provenance.maxVelocity = mDynamicsSettings.maxVelocity;
+        provenance.estimatedCount = mDynamicsResult.estimatedCount;
+        provenance.unchangedCount = mDynamicsResult.unchangedCount;
+        provenance.unsupportedCount = mDynamicsResult.unsupportedCount;
+    }
+
     provenance.protectedCount = mRetryComposition.protectedNotes.size();
     provenance.removedCount = mRetryComposition.removedNotes.size();
     provenance.insertedCount = mRetryComposition.insertedNotes.size();
@@ -659,6 +1090,10 @@ bool TranscriptionManager::acceptRegionRetry(bool inConfirmEmptyRemoval, std::st
     mLastRetryProvenance = std::move(provenance);
     mRetryComposition = {};
     mRetryCompositionReady = false;
+    mTimingProposal = {};
+    mPendingTimingProposal.reset();
+    mDynamicsResult = {};
+    mPendingDynamicsResult.reset();
 
     _updateSavedTranscription();
     _updatePostProcessing();
@@ -780,6 +1215,19 @@ void TranscriptionManager::_validateReviewedRetryCandidate()
         return;
     }
 
+    // The refinement's richer proposal (counts, parameters, algorithm version) is copied off the
+    // worker's slot only now, on the message thread, and only for a valid candidate.
+    if (mRetryOperation == RetryOperation::TimingRefinement && mPendingTimingProposal != nullptr) {
+        const std::lock_guard<std::mutex> lock(mTimingProposalMutex);
+        mTimingProposal = *mPendingTimingProposal;
+    }
+
+    // The estimate's per-note outcomes and counts likewise feed the review and the provenance.
+    if (mRetryOperation == RetryOperation::Dynamics && mPendingDynamicsResult != nullptr) {
+        const std::lock_guard<std::mutex> lock(mDynamicsResultMutex);
+        mDynamicsResult = *mPendingDynamicsResult;
+    }
+
     mRetryCompositionReady = true;
 }
 
@@ -850,6 +1298,12 @@ void TranscriptionManager::_clearRetryState()
     mRetryComposition = {};
     mRetryCompositionReady = false;
     mRegionRetryPreviewCandidate = false;
+    mRetryOperation = RetryOperation::ModelRetry;
+    mTimingProposal = {};
+    mPendingTimingProposal.reset();
+    mDynamicsResult = {};
+    mDynamicsSettings = {};
+    mPendingDynamicsResult.reset();
     mLastRetryProvenance.reset();
     mRetryPending.store(false);
 }
@@ -971,6 +1425,7 @@ void TranscriptionManager::clear()
         const ScopedLock sl(mSavedTranscriptionLock);
         mSavedTranscription.reset();
         mSavedNotesJson.reset();
+        mSavedNotesAmplitudeJson.reset();
     }
 
     mProcessor->getInstrumentMixer()->clear();
@@ -1117,6 +1572,10 @@ ValueTree TranscriptionManager::createStateTree() const
         mSavedNotesJson = notesToJson(saved.notes);
     }
 
+    if (!mSavedNotesAmplitudeJson.has_value()) {
+        mSavedNotesAmplitudeJson = String(RegionRetryState::notesToJson(saved.notes));
+    }
+
     const bool finished = saved.resumePoint.empty();
 
     // A separate node for a partial one, so an older version that knows only TRANSCRIPTION skips it
@@ -1127,6 +1586,8 @@ ValueTree TranscriptionManager::createStateTree() const
                      nullptr);
     tree.setProperty(NnId::TranscriptionModelSizeId, modelSizeToString(saved.modelSize), nullptr);
     tree.setProperty(NnId::TranscriptionNotesId, *mSavedNotesJson, nullptr);
+    // Additive: the exact amplitudes, beside the legacy four-field notes. See NnId.
+    tree.setProperty(NnId::TranscriptionNotesAmplitudeId, *mSavedNotesAmplitudeJson, nullptr);
 
     if (!finished) {
         tree.setProperty(NnId::FinalizedThroughId, saved.finalizedThrough, nullptr);
@@ -1193,7 +1654,34 @@ void TranscriptionManager::restoreFromStateTree(const ValueTree& inFullState)
     }
 
     const double duration = mProcessor->getSourceAudioManager()->getAudioSampleDuration();
-    auto notes = parseNotes(tree.getProperty(NnId::TranscriptionNotesId).toString(), duration);
+
+    // Prefer the amplitude-bearing notes when present. A session saved since Phase 5 always has
+    // them; an older one has only the four-field notes, whose amplitude is the fixed default. An
+    // unreadable extension never replaces readable notes with a different velocity result: fall
+    // back to the legacy notes and surface it below.
+    auto legacy_notes = parseNotes(tree.getProperty(NnId::TranscriptionNotesId).toString(), duration);
+
+    const String amplitude_json = tree.getProperty(NnId::TranscriptionNotesAmplitudeId).toString();
+    bool unreadable_amplitudes = false;
+    std::optional<std::vector<NoteEvent>> notes;
+
+    if (amplitude_json.isNotEmpty()) {
+        auto amplitude_notes = RegionRetryState::parseNotes(amplitude_json.toStdString(), duration);
+
+        if (amplitude_notes.has_value() && legacy_notes.has_value()
+            && sameNoteIdentity(*amplitude_notes, *legacy_notes)) {
+            notes = std::move(amplitude_notes);
+        } else {
+            unreadable_amplitudes = true;
+            NnLogger::write(NnLogger::Level::Warning,
+                            "TranscriptionManager: unreadable or inconsistent amplitude notes ignored, "
+                            "using fixed velocities");
+        }
+    }
+
+    if (!notes.has_value()) {
+        notes = std::move(legacy_notes);
+    }
 
     const std::optional<ModelSize> model_size =
         modelSizeFromString(tree.getProperty(NnId::TranscriptionModelSizeId).toString().toStdString());
@@ -1210,6 +1698,8 @@ void TranscriptionManager::restoreFromStateTree(const ValueTree& inFullState)
     mRetryComposition = {};
     mRetryCompositionReady = false;
     mRegionRetryPreviewCandidate = false;
+    mDynamicsResult = {};
+    mPendingDynamicsResult.reset();
     mLastRetryProvenance.reset();
     mRetryPending.store(false);
 
@@ -1325,6 +1815,14 @@ void TranscriptionManager::restoreFromStateTree(const ValueTree& inFullState)
                                               "The accepted transcription was restored without its retry undo "
                                               "level.");
     }
+
+    if (unreadable_amplitudes) {
+        NativeMessageBox::showMessageBoxAsync(MessageBoxIconType::NoIcon,
+                                              "Estimated velocities not restored.",
+                                              "This session's estimated velocities could not be read or were "
+                                              "saved by a newer version. The notes were restored at the "
+                                              "default velocity.");
+    }
 }
 
 void TranscriptionManager::_updateSavedTranscription()
@@ -1360,6 +1858,7 @@ void TranscriptionManager::_updateSavedTranscription()
     const ScopedLock sl(mSavedTranscriptionLock);
     mSavedTranscription = std::move(saved);
     mSavedNotesJson.reset();
+    mSavedNotesAmplitudeJson.reset();
 }
 
 void TranscriptionManager::_repaintPianoRoll()

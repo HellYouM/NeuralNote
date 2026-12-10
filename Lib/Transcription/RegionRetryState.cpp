@@ -61,6 +61,50 @@ bool readUInt64(const juce::var& inObject, const juce::Identifier& inName, std::
     outValue = static_cast<std::uint64_t>(number);
     return true;
 }
+
+/** Optional field: absent keeps the default rather than rejecting the record. */
+void readOptionalNumber(const juce::var& inObject, const juce::Identifier& inName, double& outValue)
+{
+    const juce::var value = inObject.getProperty(inName, {});
+
+    if (value.isInt() || value.isInt64() || value.isDouble()) {
+        const double number = static_cast<double>(value);
+
+        if (std::isfinite(number)) {
+            outValue = number;
+        }
+    }
+}
+
+/** Optional field: absent keeps the default rather than rejecting the record. */
+void readOptionalSize(const juce::var& inObject, const juce::Identifier& inName, std::size_t& outValue)
+{
+    const juce::var value = inObject.getProperty(inName, {});
+
+    if (value.isInt() || value.isInt64() || value.isDouble()) {
+        const double number = static_cast<double>(value);
+
+        if (std::isfinite(number) && number >= 0.0
+            && number <= static_cast<double>(std::numeric_limits<std::size_t>::max())) {
+            outValue = static_cast<std::size_t>(number);
+        }
+    }
+}
+
+/** Optional field: absent keeps the default rather than rejecting the record. */
+void readOptionalInt(const juce::var& inObject, const juce::Identifier& inName, int& outValue)
+{
+    const juce::var value = inObject.getProperty(inName, {});
+
+    if (value.isInt() || value.isInt64() || value.isDouble()) {
+        const double number = static_cast<double>(value);
+
+        if (std::isfinite(number) && number >= static_cast<double>(std::numeric_limits<int>::min())
+            && number <= static_cast<double>(std::numeric_limits<int>::max())) {
+            outValue = static_cast<int>(number);
+        }
+    }
+}
 } // namespace
 
 std::string RegionRetryState::Provenance::serialize() const
@@ -89,6 +133,18 @@ std::string RegionRetryState::Provenance::serialize() const
     object->setProperty("profileLabel", juce::String(profileLabel));
     object->setProperty("sourceName", juce::String(sourceName));
     object->setProperty("codeVersion", juce::String(codeVersion));
+    object->setProperty("operation", juce::String(operation));
+    object->setProperty("algorithmVersion", algorithmVersion);
+    object->setProperty("maxDisplacementSeconds", maxDisplacementSeconds);
+    object->setProperty("minConfidence", minConfidence);
+    object->setProperty("timingChangedCount", static_cast<juce::int64>(timingChangedCount));
+    object->setProperty("estimatorVersion", estimatorVersion);
+    object->setProperty("strength", strength);
+    object->setProperty("minVelocity", minVelocity);
+    object->setProperty("maxVelocity", maxVelocity);
+    object->setProperty("estimatedCount", static_cast<juce::int64>(estimatedCount));
+    object->setProperty("unchangedCount", static_cast<juce::int64>(unchangedCount));
+    object->setProperty("unsupportedCount", static_cast<juce::int64>(unsupportedCount));
     object->setProperty("protectedCount", static_cast<juce::int64>(protectedCount));
     object->setProperty("removedCount", static_cast<juce::int64>(removedCount));
     object->setProperty("insertedCount", static_cast<juce::int64>(insertedCount));
@@ -180,6 +236,31 @@ std::optional<RegionRetryState::Provenance> RegionRetryState::Provenance::parse(
         parsed.getProperty("sourceName", juce::String()).toString().toStdString();
     provenance.codeVersion =
         parsed.getProperty("codeVersion", juce::String()).toString().toStdString();
+
+    // Fields a Phase 4-aware session added. Absent in older sessions, where the defaults above keep
+    // the retry provenance readable instead of rejecting the whole record.
+    provenance.operation =
+        parsed.getProperty("operation", juce::String("model-retry")).toString().toStdString();
+
+    const juce::var algorithm_version = parsed.getProperty("algorithmVersion", {});
+
+    if (algorithm_version.isInt() || algorithm_version.isInt64() || algorithm_version.isDouble()) {
+        provenance.algorithmVersion = static_cast<int>(algorithm_version);
+    }
+
+    readOptionalNumber(parsed, "maxDisplacementSeconds", provenance.maxDisplacementSeconds);
+    readOptionalNumber(parsed, "minConfidence", provenance.minConfidence);
+    readOptionalSize(parsed, "timingChangedCount", provenance.timingChangedCount);
+
+    // Fields a Phase 5-aware session added for the dynamics estimate. Optional for the same reason:
+    // a timing or model retry never writes them.
+    readOptionalInt(parsed, "estimatorVersion", provenance.estimatorVersion);
+    readOptionalNumber(parsed, "strength", provenance.strength);
+    readOptionalInt(parsed, "minVelocity", provenance.minVelocity);
+    readOptionalInt(parsed, "maxVelocity", provenance.maxVelocity);
+    readOptionalSize(parsed, "estimatedCount", provenance.estimatedCount);
+    readOptionalSize(parsed, "unchangedCount", provenance.unchangedCount);
+    readOptionalSize(parsed, "unsupportedCount", provenance.unsupportedCount);
 
     return provenance;
 }

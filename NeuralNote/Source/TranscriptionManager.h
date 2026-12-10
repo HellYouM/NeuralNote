@@ -5,14 +5,18 @@
 #ifndef TranscriptionManager_h
 #define TranscriptionManager_h
 
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
 #include <JuceHeader.h>
+#include "DynamicsEstimator.h"
 #include "MuscriptorEngine.h"
 #include "RegionRetry.h"
 #include "RegionRetryController.h"
 #include "RegionRetryState.h"
+#include "TimingRefinement.h"
 #include "TranscriptionConstants.h"
 #include "TranscriptionResult.h"
 
@@ -23,6 +27,18 @@ class NeuralNoteEditor;
 class TranscriptionManager : public Timer
 {
 public:
+    /**
+     * Which selected-passage transaction produced (or is producing) the candidate. The model retry
+     * runs inference; the timing refinement moves onsets in the accepted notes without inference;
+     * the dynamics estimate rewrites velocities without inference. All share the same controller,
+     * review, accept and undo path.
+     */
+    enum class RetryOperation {
+        ModelRetry,
+        TimingRefinement,
+        Dynamics,
+    };
+
     explicit TranscriptionManager(NeuralNoteAudioProcessor* inProcessor);
 
     ~TranscriptionManager() override;
@@ -100,6 +116,32 @@ public:
                           const std::vector<msl::InstrumentGroup>& inGroups,
                           std::string* outError = nullptr);
 
+    /**
+     * Refine the onset timing of the accepted notes in one selected passage, without inference.
+     *
+     * Same transaction as a retry: the audio crop is copied, the refinement runs on a worker, the
+     * candidate is reviewed, and nothing is committed before an explicit accept. Conditioning
+     * groups are not part of this operation; the current instrument groups are preserved because
+     * only onsets move. Parameters default to disabled, so this is only ever reachable with an
+     * explicit, enabled request. Message thread.
+     */
+    bool startTimingRefinement(const RegionRetry::SourceInterval& inSelection,
+                               double inContextSeconds,
+                               const TimingRefinement::Parameters& inParameters,
+                               std::string* outError = nullptr);
+
+    /**
+     * Estimate the velocities of the accepted notes in one selected passage from the audio, without
+     * inference. Same transaction as a retry: the candidate is reviewed and nothing is committed
+     * before an explicit accept. Notes are normalized against the whole accepted arrangement, but
+     * only the ones fully inside the selection change. Conditioning groups are not part of this
+     * operation. The parameters default to a full-strength estimate, so this is only ever reachable
+     * with an explicit, enabled request. Message thread.
+     */
+    bool startDynamics(const RegionRetry::SourceInterval& inSelection,
+                       const DynamicsEstimator::Settings& inSettings,
+                       std::string* outError = nullptr);
+
     /** Stops a running retry or drops a candidate waiting for review. Message thread. */
     void cancelRegionRetry();
 
@@ -129,6 +171,22 @@ public:
 
     /** The composed replacement for the reviewed candidate; empty unless one is being reviewed. */
     const RegionRetry::Composition& getRegionRetryComposition() const;
+
+    /** Which operation the current (or last accepted) selected-passage transaction is. */
+    RetryOperation getRegionRetryOperation() const { return mRetryOperation; }
+
+    /**
+     * The last timing refinement proposal, kept only while its transaction is live (running,
+     * reviewing or just accepted). Empty for a model retry. Its `notes` are crop-local.
+     */
+    const TimingRefinement::Proposal& getTimingRefinementProposal() const { return mTimingProposal; }
+
+    /**
+     * The last dynamics estimate, kept only while its transaction is live (running, reviewing or
+     * just accepted). Its `notes` are in source time. Invalid for a model retry or timing
+     * refinement.
+     */
+    const DynamicsEstimator::Result& getDynamicsResult() const { return mDynamicsResult; }
 
     void clear();
 
@@ -217,6 +275,22 @@ private:
     RegionRetry::Composition mRetryComposition;
     bool mRetryCompositionReady = false;
     bool mRegionRetryPreviewCandidate = false;
+    RetryOperation mRetryOperation = RetryOperation::ModelRetry;
+
+    // The refinement runs on a worker, so its proposal cannot be written straight into
+    // mTimingProposal: the worker fills the shared slot under mTimingProposalMutex, and the message
+    // thread copies it into mTimingProposal (message-thread only) once the candidate is reviewed.
+    std::mutex mTimingProposalMutex;
+    std::shared_ptr<TimingRefinement::Proposal> mPendingTimingProposal;
+    TimingRefinement::Proposal mTimingProposal;
+
+    // The dynamics estimate runs on a worker for the same reason; the settings are kept beside the
+    // result so the accepted provenance can record what was asked for.
+    std::mutex mDynamicsResultMutex;
+    std::shared_ptr<DynamicsEstimator::Result> mPendingDynamicsResult;
+    DynamicsEstimator::Result mDynamicsResult;
+    DynamicsEstimator::Settings mDynamicsSettings;
+
     std::optional<RegionRetryState::Provenance> mLastRetryProvenance;
     std::atomic<bool> mRetryPending {false};
     bool mResetEngineAfterRetry = false;
@@ -276,6 +350,9 @@ private:
     std::optional<SavedTranscription> mSavedTranscription;
     // mSavedTranscription's notes as JSON, built on the first createStateTree after they change.
     mutable std::optional<String> mSavedNotesJson;
+    // The same notes with the amplitude field, written beside the legacy JSON. Always written, so a
+    // reader with dynamics support sees the exact accepted amplitudes.
+    mutable std::optional<String> mSavedNotesAmplitudeJson;
     mutable CriticalSection mSavedTranscriptionLock;
 
     // How far mRawNotes is complete; see getFinalizedThrough.
