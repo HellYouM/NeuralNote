@@ -11,6 +11,8 @@
 #ifndef JUCE_STANDALONE_APPLICATION
 #else
 
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 #include "PluginProcessor.h"
@@ -49,6 +51,109 @@ static juce::var obj(std::initializer_list<std::pair<juce::Identifier, juce::var
     for (auto& [k, v] : pairs)
         o->setProperty(k, v);
     return juce::var(o);
+}
+
+static juce::var groupIds(std::span<const msl::InstrumentGroup> groups)
+{
+    juce::Array<juce::var> ids;
+    for (const auto group : groups) ids.add(static_cast<int>(group));
+    return ids;
+}
+
+static juce::var replacementScopeJson(const RegionRetry::ReplacementScope& inScope)
+{
+    return obj({
+        {"mode", juce::var(inScope.mode == RegionRetry::ReplacementScope::Mode::SelectedInstruments
+                               ? "selected"
+                               : "all")},
+        {"group_ids", groupIds(inScope.groups)},
+    });
+}
+
+static juce::var scopeGroupReportsJson(const std::vector<RegionRetry::ScopeGroupReport>& inReports)
+{
+    juce::Array<juce::var> reports;
+
+    for (const auto& report : inReports)
+    {
+        reports.add(obj({
+            {"group_id",               juce::var(static_cast<int>(report.group))},
+            {"group_label",            instrumentDisplayForGroup(report.group).name},
+            {"replaceable_count",      juce::var(static_cast<int>(report.replaceableCount))},
+            {"removed_count",          juce::var(static_cast<int>(report.removedCount))},
+            {"inserted_count",         juce::var(static_cast<int>(report.insertedCount))},
+            {"ignored_candidate_count",juce::var(static_cast<int>(report.ignoredCandidateCount))},
+            {"would_empty",            juce::var(report.wouldEmpty)},
+            {"zero_result",            juce::var(report.zeroResult)},
+        }));
+    }
+
+    return juce::var(reports);
+}
+
+// ── Correction diagnostics ───────────────────────────────────────────────────
+
+static const char* correctionOutcomeString(RegionRetryController::Outcome inOutcome)
+{
+    switch (inOutcome)
+    {
+        case RegionRetryController::Outcome::None:      return "none";
+        case RegionRetryController::Outcome::Accepted:  return "accepted";
+        case RegionRetryController::Outcome::Rejected:  return "rejected";
+        case RegionRetryController::Outcome::Cancelled: return "cancelled";
+        case RegionRetryController::Outcome::Failed:    return "failed";
+    }
+    return "none";
+}
+
+static const char* correctionOperationString(TranscriptionManager::RetryOperation inOperation)
+{
+    switch (inOperation)
+    {
+        case TranscriptionManager::RetryOperation::ModelRetry:       return "model_retry";
+        case TranscriptionManager::RetryOperation::TimingRefinement: return "timing_refinement";
+        case TranscriptionManager::RetryOperation::Dynamics:         return "dynamics";
+    }
+    return "";
+}
+
+// Reads only what the controller and manager already publish on the message thread. It never
+// polls, reaps or mutates either of them.
+static juce::var correctionDiagnostics(const TranscriptionManager* inManager)
+{
+    if (inManager == nullptr)
+        return obj({{"correction_state",   juce::var("idle")},
+                    {"correction_outcome", juce::var("none")},
+                    {"correction_error",   juce::var("")},
+                    {"correction_operation", juce::var("")}});
+
+    const auto& ctrl = inManager->getRegionRetryController();
+    const auto state = ctrl.getState();
+    const auto outcome = ctrl.getOutcome();
+
+    const char* stateString = "idle";
+    if (state == RegionRetryController::State::Running)
+        stateString = "running";
+    else if (state == RegionRetryController::State::Reviewing)
+        stateString = "reviewing";
+
+    // The operation label belongs to a live transaction or its terminal outcome. A fresh manager
+    // defaults to ModelRetry internally, so without this gate it would name an operation that
+    // never ran.
+    const bool hasOperation = state == RegionRetryController::State::Running
+                              || state == RegionRetryController::State::Reviewing
+                              || outcome != RegionRetryController::Outcome::None;
+
+    return obj({
+        {"correction_state",     juce::var(stateString)},
+        {"correction_outcome",   juce::var(correctionOutcomeString(outcome))},
+        {"correction_error",     juce::var(outcome == RegionRetryController::Outcome::Failed
+                                              ? juce::String(ctrl.getError())
+                                              : juce::String())},
+        {"correction_operation", juce::var(hasOperation
+                                              ? correctionOperationString(inManager->getRegionRetryOperation())
+                                              : "")},
+    });
 }
 
 // ── McpBridgeDispatcher ───────────────────────────────────────────────────────
@@ -184,7 +289,7 @@ std::string McpBridgeDispatcher::makeInitializeResponse(const juce::var& inId) c
     addTool("control_transcription",    "Control a running transcription: action = pause | resume | discard.");
     addTool("get_notes",                "Get notes in a time range (start_secs, end_secs, max_count).");
     addTool("export_midi",              "Export the current transcription to a MIDI file.");
-    addTool("prepare_region_retry",     "Start a region retry for a selected passage.");
+    addTool("prepare_region_retry",     "Start a model retry for a selected passage, optionally replacing only selected instrument groups. The replacement scope does not change inference conditioning; selected groups must be part of nonempty conditioning. Omit it for all instruments.");
     addTool("prepare_timing_refinement","Refine onset timing for a selected passage.");
     addTool("prepare_dynamics",         "Estimate note dynamics for a selected passage.");
     addTool("get_candidate",            "Get the current candidate proposal (if in Reviewing state).");
@@ -196,6 +301,8 @@ std::string McpBridgeDispatcher::makeInitializeResponse(const juce::var& inId) c
     addTool("update_batch_job",         "Update the configuration of a queued job.");
     addTool("remove_batch_job",         "Remove a job from the batch queue.");
     addTool("control_batch",            "Control batch dispatch: action = start | pause | stop_after_current | stop_queue | cancel_current | retry_job.");
+
+    tools->getProperty("prepare_region_retry").getDynamicObject()->setProperty("inputSchema", juce::JSON::parse(R"schema({"type":"object","properties":{"start_secs":{"type":"number"},"end_secs":{"type":"number"},"context_secs":{"type":"number","default":5.0},"replacement_scope":{"type":"object","description":"Omit for all instruments. selected group_ids are named IDs from list_instrument_presets.groups, the same IDs set_instrument_groups accepts; duplicates are sorted and deduplicated.","properties":{"mode":{"type":"string","enum":["all","selected"]},"group_ids":{"type":"array","items":{"type":"integer"},"minItems":1,"description":"Named instrument-group IDs from list_instrument_presets.groups; duplicates are normalized."}},"required":["mode"],"additionalProperties":false,"allOf":[{"if":{"properties":{"mode":{"const":"all"}},"required":["mode"]},"then":{"not":{"required":["group_ids"]}}},{"if":{"properties":{"mode":{"const":"selected"}},"required":["mode"]},"then":{"required":["group_ids"]}}]}},"required":["start_secs","end_secs"],"additionalProperties":false})schema"));
 
     addTool("get_instrument_settings", "Read inference conditioning selection, preset/profile identity, inclusive melodic output range and current edit permissions.");
     tools->getProperty("get_instrument_settings").getDynamicObject()->setProperty("inputSchema", juce::JSON::parse(R"schema({"type":"object","properties":{},"additionalProperties":false})schema"));
@@ -274,31 +381,33 @@ juce::var McpBridgeDispatcher::_getStatus(const juce::var& /*args*/)
             transcriptionError = juce::String(mgr->getBatchError());
     }
 
-    // Correction state.
-    juce::String correctionState = "idle";
-    if (mgr)
-    {
-        if (mgr->getRegionRetryController().getState() == RegionRetryController::State::Running)
-            correctionState = "running";
-        else if (mgr->getRegionRetryController().getState() == RegionRetryController::State::Reviewing)
-            correctionState = "reviewing";
-    }
-
     // Batch state.
     auto& bq = mProcessor.getBatchQueueController();
     const char* batchDispatch = (bq.dispatch() == BatchQueueStore::Dispatch::Running) ? "running" : "paused";
 
-    return obj({
+    auto result = obj({
         {"state",              juce::var(stateStr)},
         {"source_path",        juce::var(sourcePath)},
         {"source_duration",    juce::var(sourceDuration)},
         {"progress",           juce::var(progress)},
         {"progress_phase",     juce::var(progressPhase)},
         {"transcription_error",juce::var(transcriptionError)},
-        {"correction_state",   juce::var(correctionState)},
         {"batch_dispatch",     juce::var(batchDispatch)},
         {"batch_active_job_id",juce::var(juce::String(bq.currentJobId()))},
     });
+
+    // Correction diagnostics are additive: a failed correction stays a successful status call.
+    auto* resultObj = result.getDynamicObject();
+    auto diagnostics = correctionDiagnostics(mgr);
+    if (auto* diagnosticsObj = diagnostics.getDynamicObject())
+    {
+        resultObj->setProperty("correction_state",     diagnosticsObj->getProperty("correction_state"));
+        resultObj->setProperty("correction_outcome",   diagnosticsObj->getProperty("correction_outcome"));
+        resultObj->setProperty("correction_error",     diagnosticsObj->getProperty("correction_error"));
+        resultObj->setProperty("correction_operation", diagnosticsObj->getProperty("correction_operation"));
+    }
+
+    return result;
 }
 
 juce::var McpBridgeDispatcher::_listProfiles(const juce::var& /*args*/)
@@ -527,16 +636,132 @@ juce::var McpBridgeDispatcher::_prepareRegionRetry(const juce::var& args)
     if (!mgr)
         throw ToolError {kAppError, "TranscriptionManager not available"};
 
-    double selStart      = _optDouble(args, "start_secs", 0.0);
-    double selEnd        = _optDouble(args, "end_secs", 0.0);
-    double contextSecs   = _optDouble(args, "context_secs", RegionRetry::DEFAULT_CONTEXT_SECONDS);
+    auto* argsObj = args.getDynamicObject();
+    if (!argsObj)
+        throw ToolError {kInvalidParams, "arguments must be an object."};
+
+    for (const auto& property : argsObj->getProperties())
+    {
+        const juce::String name = property.name.toString();
+        const bool known = name == "start_secs" || name == "end_secs"
+                           || name == "context_secs" || name == "replacement_scope";
+        if (!known)
+            throw ToolError {kInvalidParams, "Unknown argument: " + name.toStdString()};
+    }
+
+    const auto finiteNumber = [argsObj](const char* key, double def) {
+        if (!argsObj->hasProperty(key))
+            return def;
+
+        const auto value = argsObj->getProperty(key);
+        if (value.isBool() || (!value.isDouble() && !value.isInt() && !value.isInt64()))
+            throw ToolError {kInvalidParams, std::string(key) + " must be a finite number."};
+
+        const double result = static_cast<double>(value);
+        if (!std::isfinite(result))
+            throw ToolError {kInvalidParams, std::string(key) + " must be a finite number."};
+        return result;
+    };
+
+    const double selStart    = finiteNumber("start_secs", 0.0);
+    const double selEnd      = finiteNumber("end_secs", 0.0);
+    const double contextSecs = finiteNumber("context_secs", RegionRetry::DEFAULT_CONTEXT_SECONDS);
 
     if (selEnd <= selStart)
         throw ToolError {kInvalidParams, "end_secs must be > start_secs"};
 
+    RegionRetry::ReplacementScope scope;
+
+    if (argsObj->hasProperty("replacement_scope"))
+    {
+        const auto scopeValue = argsObj->getProperty("replacement_scope");
+        auto* scopeObj = scopeValue.getDynamicObject();
+        if (!scopeObj)
+            throw ToolError {kInvalidParams, "replacement_scope must be an object."};
+
+        for (const auto& property : scopeObj->getProperties())
+        {
+            const juce::String name = property.name.toString();
+            const bool known = name == "mode" || name == "group_ids";
+            if (!known)
+                throw ToolError {kInvalidParams,
+                    "Unknown replacement_scope argument: " + name.toStdString()};
+        }
+
+        if (!scopeObj->hasProperty("mode"))
+            throw ToolError {kInvalidParams, "replacement_scope.mode is required."};
+
+        const auto modeValue = scopeObj->getProperty("mode");
+        if (!modeValue.isString())
+            throw ToolError {kInvalidParams, "replacement_scope.mode must be 'all' or 'selected'."};
+
+        const juce::String mode = modeValue.toString();
+
+        if (mode == "all")
+        {
+            if (scopeObj->hasProperty("group_ids"))
+                throw ToolError {kInvalidParams,
+                    "replacement_scope.group_ids must be omitted when mode is 'all'."};
+        }
+        else if (mode == "selected")
+        {
+            if (!scopeObj->hasProperty("group_ids"))
+                throw ToolError {kInvalidParams,
+                    "replacement_scope.group_ids is required when mode is 'selected'."};
+
+            const auto* ids = scopeObj->getProperty("group_ids").getArray();
+            if (ids == nullptr)
+                throw ToolError {kInvalidParams,
+                    "replacement_scope.group_ids must be an array of integer IDs from list_instrument_presets."};
+            if (ids->isEmpty())
+                throw ToolError {kInvalidParams,
+                    "replacement_scope.group_ids must contain at least one instrument group."};
+
+            std::vector<msl::InstrumentGroup> groups;
+            groups.reserve(static_cast<std::size_t>(ids->size()));
+
+            for (const auto& id : *ids)
+            {
+                if (id.isBool() || (!id.isInt() && !id.isInt64()))
+                    throw ToolError {kInvalidParams,
+                        "Each replacement_scope.group_ids entry must be an integer ID from list_instrument_presets."};
+
+                const juce::int64 raw = static_cast<juce::int64>(id);
+                if (raw < 0 || raw > 127)
+                    throw ToolError {kInvalidParams,
+                        "Each replacement_scope.group_ids entry must be a supported integer ID from list_instrument_presets."};
+
+                const auto group = static_cast<msl::InstrumentGroup>(static_cast<int>(raw));
+                if (!InstrumentProfile::isSupportedGroup(group))
+                    throw ToolError {kInvalidParams,
+                        "Unknown replacement_scope.group_ids entry; use list_instrument_presets."};
+
+                groups.push_back(group);
+            }
+
+            std::string scope_error;
+            std::optional<RegionRetry::ReplacementScope> normalized =
+                RegionRetry::ReplacementScope::selected(groups, &scope_error);
+            if (!normalized.has_value())
+                throw ToolError {kInvalidParams, scope_error};
+
+            scope = *normalized;
+        }
+        else
+        {
+            throw ToolError {kInvalidParams,
+                "replacement_scope.mode must be 'all' or 'selected'."};
+        }
+    }
+
     RegionRetry::SourceInterval sel {selStart, selEnd};
+    const std::vector<msl::InstrumentGroup> conditioning =
+        InstrumentSelection::get(mProcessor.getValueTree());
+
     std::string err;
-    bool ok = mgr->startRegionRetry(sel, contextSecs, &err);
+    const bool ok = mRetryStartOverride
+                        ? mRetryStartOverride(sel, contextSecs, conditioning, scope, err)
+                        : mgr->startRegionRetry(sel, contextSecs, conditioning, scope, &err);
     if (!ok)
         throw ToolError {kAppError, "prepare_region_retry failed: " + err};
 
@@ -607,7 +832,15 @@ juce::var McpBridgeDispatcher::_getCandidate(const juce::var& args)
 
     auto& ctrl = mgr->getRegionRetryController();
     if (ctrl.getState() != RegionRetryController::State::Reviewing)
+    {
+        if (ctrl.getOutcome() == RegionRetryController::Outcome::Failed)
+        {
+            const std::string message = ctrl.getError().empty() ? "The retry failed." : ctrl.getError();
+            throw ToolError {kAppError, message, correctionDiagnostics(mgr)};
+        }
+
         throw ToolError {kAppError, "No candidate available (not in Reviewing state)"};
+    }
 
     // Bump handle if the composition changed since the last call.
     // We track this by checking the composition object identity isn't stale.
@@ -633,6 +866,10 @@ juce::var McpBridgeDispatcher::_getCandidate(const juce::var& args)
             }
             return "unknown";
         }())},
+        {"replacement_scope", replacementScopeJson(comp.scope)},
+        {"scope_group_reports", scopeGroupReportsJson(comp.scopeGroupReports)},
+        {"ignored_by_scope_count", juce::var(static_cast<int>(comp.ignoredByScopeNotes.size()))},
+        {"requires_empty_removal_confirmation", juce::var(comp.requiresEmptyRemovalConfirmation)},
     });
 }
 
@@ -927,13 +1164,6 @@ juce::var McpBridgeDispatcher::_serializeNotes(const std::vector<NoteEvent>& inN
 }
 
 // Instrument settings use the same state helpers and bounded, locked profile store as the UI.
-static juce::var groupIds(std::span<const msl::InstrumentGroup> groups)
-{
-    juce::Array<juce::var> ids;
-    for (const auto group : groups) ids.add(static_cast<int>(group));
-    return ids;
-}
-
 juce::var McpBridgeDispatcher::_getInstrumentSettings(const juce::var& args)
 {
     if (!args.isVoid()) _validateInstrumentArgs(args, {});

@@ -122,7 +122,7 @@ Connection order:
 
 | Tool | Description |
 |------|-------------|
-| `get_status` | App state, loaded source, progress, correction and batch state |
+| `get_status` | App state, loaded source, progress, correction diagnostics and batch state |
 | `list_profiles` | Legacy model-size catalog (small / medium / large); use `list_instrument_profiles` for saved selections |
 | `list_runtime_options` | Available models and compute devices |
 | `load_audio` | Load an audio file (`path`, optional `replace`) |
@@ -130,10 +130,10 @@ Connection order:
 | `control_transcription` | `action`: pause / resume / discard |
 | `get_notes` | Notes in a time range (`start_secs`, `end_secs`, `max_count`) |
 | `export_midi` | Export to MIDI (`path`, optional `overwrite`) |
-| `prepare_region_retry` | Start a model retry on a passage (`start_secs`, `end_secs`) |
+| `prepare_region_retry` | Start a model retry (`start_secs`, `end_secs`, optional `context_secs`) with optional `replacement_scope` (`all` or `selected` `group_ids`) |
 | `prepare_timing_refinement` | Refine onset timing on a passage |
 | `prepare_dynamics` | Estimate dynamics on a passage |
-| `get_candidate` | Read the current candidate (returns `candidate_handle`) |
+| `get_candidate` | Read the current candidate (`candidate_handle`, notes, replacement scope and per-group reports); a failed correction returns `-32000` with structured diagnostics |
 | `accept_candidate` | Accept the candidate (`candidate_handle`) |
 | `reject_candidate` | Reject the candidate |
 | `undo_last_correction` | Undo the last accepted correction |
@@ -203,10 +203,10 @@ the full Phase 1 persistence/restore acceptance test.
 # Native dispatcher + endpoint boundary tests (C++):
 cmake -B build-dev -DNEURALNOTE_COPY_PLUGIN_AFTER_BUILD=OFF -DBUILD_UNIT_TESTS=ON
 cmake --build build-dev --target McpBridgeTests
-nn_bridge_test_home="$(mktemp -d /tmp/nn-bridge-tests.XXXXXX)"
-HOME="$nn_bridge_test_home" CFFIXED_USER_HOME="$nn_bridge_test_home" \
-  ./build-dev/Tests/McpBridgeTests_artefacts/Release/McpBridgeTests
-# Remove the private test home after the suite finishes.
+./build-dev/Tests/McpBridgeTests_artefacts/Release/McpBridgeTests
+
+# Fresh-process GPU enumeration/shutdown regression (no inference):
+./build-dev/Tests/McpBridgeTests_artefacts/Release/McpBridgeTests --device-listing-shutdown
 
 # Companion MCP-conformance test with a real MCP client + fake endpoint:
 python3 Tools/mcp_bridge/test_bridge_client.py
@@ -219,13 +219,61 @@ python3 Tools/mcp_bridge/test_e2e_smoke.py \
     build-dev/NeuralNote_artefacts/Release/Standalone/NeuralNote.app/Contents/MacOS/NeuralNote
 ```
 
+The native MCP test binary creates and removes a private `/tmp/nn-mcp-tests-*`
+data directory automatically, including its default socket, queue, profiles,
+settings and logs. This is enabled only for the `McpBridgeTests` target; production
+app paths are unchanged. It can run while the standalone owns its normal MCP
+socket. Environment-only home overrides are not required for this native suite.
+The `--settings-fixture` mode also uses private default storage in addition to
+the explicit fixture socket/profile paths supplied by its caller. This isolation
+does not change the separate production-app smoke script's setup requirements.
+
+The shutdown regression starts background device enumeration and immediately
+tears down JUCE. It checks that enumeration has completed before shutdown returns.
+Waiting only in a C++ static future destructor allowed backend static teardown
+to race with enumeration; a JUCE shutdown owner now waits earlier.
+
+## Instrument-scoped retry through MCP
+
+`prepare_region_retry` keeps its historical behavior when `replacement_scope` is
+omitted: every instrument not protected by the selected interval is replaced, and
+the current conditioning order is passed to the manager unchanged. An explicit
+`{"mode":"all"}` is equivalent and must omit `group_ids`. An explicit
+`{"mode":"selected","group_ids":[...]}` uses the named group IDs advertised by
+`list_instrument_presets.groups`, the same IDs `set_instrument_groups` accepts.
+Duplicates are sorted and deduplicated by `RegionRetry::ReplacementScope`; the
+companion forwards them verbatim and never normalizes them in Python.
+
+The replacement scope is separate from inference conditioning. Empty conditioning
+permits any valid selected scope; nonempty conditioning requires every selected
+group to be present, and the manager refuses a mismatch with `-32000`. Null,
+non-object or unknown-shaped scopes, missing/unknown modes, non-array or empty
+`group_ids`, unsupported IDs and IDs supplied with `mode: all` are `-32602`
+before the manager is called. No invalid scope is silently treated as `all`.
+
+While reviewing, `get_candidate` keeps its existing fields and adds:
+`replacement_scope`, `scope_group_reports` (one entry per named in-scope group,
+plus named out-of-scope groups that own protected notes or ignored candidates),
+`ignored_by_scope_count` and `requires_empty_removal_confirmation`. Each report has
+`group_id`, `group_label`, `replaceable_count`, `removed_count`, `inserted_count`,
+`ignored_candidate_count`, `would_empty` and `zero_result`. These counts and
+reports describe the whole candidate even when `get_candidate` paginates `notes`.
+Out-of-scope notes and candidate notes for unnamed programs are counted as
+ignored, never invented into a report.
+
+`accept_candidate` still requires `confirm_empty_removal: true` when any in-scope
+group would lose all its notes in the selection. The existing one-level undo,
+accepted-note, preview, MIDI-export and source/range staleness behavior is
+unchanged.
+
 ## Notes
 
 - Standalone only. The VST3 / AU formats expose no IPC endpoint.
 - Socket writes happen on the app's IO thread, never the message or audio
   thread; the message thread only enqueues bytes (non-blocking).
 - Long-running operations (transcription, region retry) start asynchronously —
-  poll `get_status` for progress and `correction_state`.
+  poll `get_status` for progress, `correction_state`, `correction_outcome`,
+  `correction_error` and `correction_operation`.
 - After write initiation, timeout/disconnect/malformed or mismatched responses
   report an uncertain outcome and invalidate the connection. The next explicit
   call reconnects; the failed command is never replayed. Inspect status and the
@@ -243,3 +291,10 @@ python3 Tools/mcp_bridge/test_e2e_smoke.py \
   handle is rejected before touching app state.
 - Windows is not yet supported by the C++ endpoint (`MSG_NOSIGNAL`/`AF_UNIX`
   specifics); macOS and Linux only.
+
+## Correction diagnostics
+
+`get_status` reports `correction_state`, `correction_outcome`,
+`correction_error`, and `correction_operation`. A failed correction still
+returns a successful status response. A failed `get_candidate` returns the
+application error `-32000` and the same structured diagnostics.

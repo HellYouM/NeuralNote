@@ -74,7 +74,7 @@ class FakeEndpoint:
         self.received: list[dict] = []
         self.writers = set()
         self.errors = []
-        self.next_response = None
+        self.next_response: dict | None = None
 
     async def start(self):
         self.server = await asyncio.start_unix_server(self._handle, path=self.socket_path)
@@ -205,6 +205,38 @@ async def run() -> int:
                 check(payload.get("state") == "empty",
                       "get_status content carries state=empty", str(payload))
 
+                # Additive correction diagnostics are carried without turning a
+                # failed correction into a failed status call.
+                correction = {
+                    "correction_state": "idle",
+                    "correction_outcome": "failed",
+                    "correction_error": "worker exploded",
+                    "correction_operation": "model_retry",
+                }
+                endpoint.next_response = {"result": {"state": "populated", **correction}}
+                res = await session.call_tool("get_status", {})
+                payload = json.loads(res.content[0].text)
+                check(not res.isError and all(payload.get(k) == v for k, v in correction.items())
+                      and payload.get("state") == "populated",
+                      "get_status passes additive correction diagnostics through")
+
+                # A failed candidate is an MCP tool error whose structured data
+                # carries the same correction diagnostics.
+                failed_candidate = {
+                    "code": -32000,
+                    "message": "worker exploded",
+                    "data": correction,
+                }
+                endpoint.next_response = {"error": failed_candidate}
+                res = await session.call_tool("get_candidate", {})
+                check(res.isError is True,
+                      "failed get_candidate marks CallToolResult.isError=true")
+                check(res.structuredContent == {"error": failed_candidate},
+                      "failed get_candidate structured correction data passes through",
+                      str(res.structuredContent))
+                check("worker exploded" in res.content[0].text,
+                      "failed get_candidate actionable message reaches the client")
+
                 # 4. argument mapping — load_audio echoes the path through the socket
                 res2 = await session.call_tool("load_audio", {"path": "/tmp/x.wav", "replace": True})
                 echo = json.loads(res2.content[0].text)
@@ -300,6 +332,136 @@ async def run() -> int:
                     res = await session.call_tool(tool, args)
                     check(res.isError and len(endpoint.received) == before,
                           f"{tool}: invalid schema blocked before native request: {args}")
+                # The scoped-retry extension is schema-equivalent to the native
+                # dispatcher and forwards arguments verbatim. Normalization and
+                # app validation stay in C++.
+                prepare_tool = next(t for t in tools_result.tools if t.name == "prepare_region_retry")
+                scope_schema = prepare_tool.inputSchema["properties"]["replacement_scope"]
+                check(scope_schema.get("type") == "object"
+                      and scope_schema.get("additionalProperties") is False
+                      and scope_schema.get("required") == ["mode"],
+                      "prepare_region_retry advertises a closed replacement_scope")
+                mode_schema = scope_schema["properties"]["mode"]
+                ids_schema = scope_schema["properties"]["group_ids"]
+                check(mode_schema.get("enum") == ["all", "selected"],
+                      "replacement_scope.mode enum is all/selected")
+                check(ids_schema.get("type") == "array"
+                      and ids_schema.get("items", {}).get("type") == "integer"
+                      and ids_schema.get("minItems") == 1
+                      and "uniqueItems" not in ids_schema,
+                      "replacement_scope.group_ids requires integers and normalizes duplicates")
+                check(len(scope_schema.get("allOf", [])) == 2,
+                      "replacement_scope conditionals bind mode to group_ids")
+                check("replacement scope" in prepare_tool.description
+                      and "conditioning" in prepare_tool.description,
+                      "prepare_region_retry description distinguishes scope from conditioning")
+                candidate_tool = next(t for t in tools_result.tools if t.name == "get_candidate")
+                check(all(field in candidate_tool.description for field in (
+                          "replacement_scope", "scope_group_reports",
+                          "ignored_by_scope_count", "requires_empty_removal_confirmation",
+                          "pagination")),
+                      "get_candidate description documents the additive scope report")
+
+                scoped_args = {
+                    "start_secs": 0.5,
+                    "end_secs": 2.0,
+                    "context_secs": 1.0,
+                    "replacement_scope": {"mode": "selected", "group_ids": [8, 0, 8]},
+                }
+                before = len(endpoint.received)
+                await session.call_tool("prepare_region_retry", scoped_args)
+                captured = endpoint.received[before:]
+                check(len(captured) == 1 and captured[0]["params"] == {
+                          "name": "prepare_region_retry", "arguments": scoped_args},
+                      "prepare_region_retry forwards the exact selected scope, duplicates included")
+                check(captured and captured[0]["params"]["arguments"]["replacement_scope"]["group_ids"] == [8, 0, 8],
+                      "the Python companion never reorders or deduplicates group_ids")
+
+                before = len(endpoint.received)
+                await session.call_tool("prepare_region_retry", {
+                    "start_secs": 0.5, "end_secs": 2.0,
+                    "replacement_scope": {"mode": "all"}})
+                captured = endpoint.received[before:]
+                check(len(captured) == 1 and captured[0]["params"]["arguments"] == {
+                          "start_secs": 0.5, "end_secs": 2.0,
+                          "replacement_scope": {"mode": "all"}},
+                      "prepare_region_retry forwards explicit all without adding group_ids")
+
+                for args, label in [
+                    ({"start_secs": 0.5, "end_secs": 2.0, "replacement_scope": None},
+                     "null replacement_scope"),
+                    ({"start_secs": 0.5, "end_secs": 2.0, "replacement_scope": {}},
+                     "missing mode"),
+                    ({"start_secs": 0.5, "end_secs": 2.0,
+                      "replacement_scope": {"mode": "bogus"}}, "unknown mode"),
+                    ({"start_secs": 0.5, "end_secs": 2.0,
+                      "replacement_scope": {"mode": "all", "group_ids": [0]}},
+                     "group_ids with all"),
+                    ({"start_secs": 0.5, "end_secs": 2.0,
+                      "replacement_scope": {"mode": "selected"}},
+                     "selected without group_ids"),
+                    ({"start_secs": 0.5, "end_secs": 2.0,
+                      "replacement_scope": {"mode": "selected", "group_ids": []}},
+                     "empty selected group_ids"),
+                    ({"start_secs": 0.5, "end_secs": 2.0,
+                      "replacement_scope": {"mode": "selected", "group_ids": [True]}},
+                     "boolean group ID"),
+                    ({"start_secs": 0.5, "end_secs": 2.0,
+                      "replacement_scope": {"mode": "selected", "group_ids": ["0"]}},
+                     "string group ID"),
+                    ({"start_secs": 0.5, "end_secs": 2.0,
+                      "replacement_scope": {"mode": "all", "unexpected": 1}},
+                     "unknown nested scope field"),
+                ]:
+                    before = len(endpoint.received)
+                    res = await session.call_tool("prepare_region_retry", args)
+                    check(res.isError and len(endpoint.received) == before,
+                          f"prepare_region_retry invalid schema blocked before native request: {label}")
+
+                scoped_candidate = {
+                    "candidate_handle": 3,
+                    "note_count": 4,
+                    "notes": [{"start": 1.0, "end": 1.25, "pitch": 41,
+                               "amplitude": 0.55, "program": 33, "is_drum": False}],
+                    "operation": "model_retry",
+                    "replacement_scope": {"mode": "selected", "group_ids": [0, 8, 9]},
+                    "scope_group_reports": [
+                        {"group_id": 0, "group_label": "Piano", "replaceable_count": 1,
+                         "removed_count": 1, "inserted_count": 0,
+                         "ignored_candidate_count": 0, "would_empty": True,
+                         "zero_result": False},
+                        {"group_id": 4, "group_label": "Acoustic Guitar",
+                         "replaceable_count": 1, "removed_count": 0,
+                         "inserted_count": 0, "ignored_candidate_count": 1,
+                         "would_empty": False, "zero_result": True},
+                        {"group_id": 9, "group_label": "Violin", "replaceable_count": 0,
+                         "removed_count": 0, "inserted_count": 0,
+                         "ignored_candidate_count": 0, "would_empty": False,
+                         "zero_result": True},
+                    ],
+                    "ignored_by_scope_count": 3,
+                    "requires_empty_removal_confirmation": True,
+                }
+                endpoint.next_response = {"result": scoped_candidate}
+                res = await session.call_tool("get_candidate", {"start_secs": 0.0, "end_secs": 1.0,
+                                                                 "max_count": 1})
+                check(not res.isError and res.structuredContent == scoped_candidate
+                      and json.loads(res.content[0].text) == scoped_candidate,
+                      "get_candidate passes scope reports and confirmation through unchanged")
+
+                prepare_error = {
+                    "code": -32000,
+                    "message": "The replacement scope must be part of the conditioning groups.",
+                    "data": {"correction_state": "idle"},
+                }
+                endpoint.next_response = {"error": prepare_error}
+                res = await session.call_tool("prepare_region_retry", {
+                    "start_secs": 0.5, "end_secs": 2.0,
+                    "replacement_scope": {"mode": "selected", "group_ids": [9]}})
+                check(res.isError is True and res.structuredContent == {"error": prepare_error}
+                      and "replacement scope" in res.content[0].text,
+                      "prepare_region_retry app error keeps isError and structured data")
+
                 model_tool = next(t for t in tools_result.tools if t.name == "list_profiles")
                 check("model sizes" in model_tool.description and "list_instrument_profiles" in model_tool.description,
                       "legacy list_profiles description distinguishes instrument catalog")

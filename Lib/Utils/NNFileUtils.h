@@ -20,6 +20,11 @@
 namespace NNFileUtils
 {
 
+#if defined(NEURALNOTE_TEST_STORAGE)
+/** Test binary only: configure private storage before constructing any processors or singletons. */
+void setNeuralNoteDirectoryForTests(const juce::File& inDirectory);
+#endif
+
 /** <user application data>/NeuralNote: ~/Library on macOS, %APPDATA% on Windows, ~/.config on Linux. */
 juce::File getNeuralNoteDirectory();
 

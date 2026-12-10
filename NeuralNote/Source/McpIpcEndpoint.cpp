@@ -20,6 +20,7 @@
 #include <poll.h>
 
 #include "NnLogger.h"
+#include "NNFileUtils.h"
 #include "PluginProcessor.h"
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -29,8 +30,7 @@ static std::string _socketDirectory()
     // JUCE userApplicationDataDirectory is ~/Library on macOS and ~/.config on
     // Linux, so the directory is ~/Library/NeuralNote or ~/.config/NeuralNote.
     // The Python companion mirrors this exact resolution.
-    auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                   .getChildFile("NeuralNote");
+    auto dir = NNFileUtils::getNeuralNoteDirectory();
     dir.createDirectory();
     return dir.getFullPathName().toStdString();
 }

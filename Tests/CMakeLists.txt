@@ -155,6 +155,7 @@ foreach (dir ${lib_sources})
 endforeach ()
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
+        NEURALNOTE_TEST_STORAGE=1
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         JUCE_MODAL_LOOPS_PERMITTED=1

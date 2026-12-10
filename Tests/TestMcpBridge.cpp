@@ -14,6 +14,9 @@
 #include <bit>
 #include <thread>
 #include <tuple>
+#include <memory>
+#include <optional>
+#include <cstdint>
 #include "InstrumentPresetState.h"
 #include "InstrumentSelection.h"
 #include "BatchQueueController.h"
@@ -28,6 +31,10 @@
 #include "PluginProcessor.h"
 #include "McpIpcEndpoint.h"
 #include "McpBridgeDispatcher.h"
+#include "NNFileUtils.h"
+#include "ComputeDevices.h"
+#include <cstdlib>
+#include <stdexcept>
 
 // ─── Test utilities ────────────────────────────────────────────────────────
 
@@ -371,23 +378,45 @@ static void testBatchQueue()
 // Test-only access installs raw notes directly, never a saved session or inference result.
 struct McpSettingsTestAccess
 {
-    static void populate(NeuralNoteAudioProcessor& p) {
+    static void populate(NeuralNoteAudioProcessor& p, std::vector<NoteEvent> notes) {
         auto& m = *p.getTranscriptionManager();
-        m.mRawNotes.clear();
+        m.mRawNotes = std::move(notes);
+        p.setStateToPopulatedAudioAndMidiRegions();
+        m.refreshPostProcessing();
+        m.mRetryHistory.reset(m.mRawNotes);
+    }
+    static void populate(NeuralNoteAudioProcessor& p) {
+        std::vector<NoteEvent> notes;
         for (auto [pitch, program, start, amplitude] : std::vector<std::tuple<int,int,double,float>>{
                  {40,33,0.75,0.3f}, {60,0,1.25,0.5f}, {72,27,2.0,0.8f}, {38,128,2.5,0.65f}}) {
             NoteEvent n; n.pitch=pitch; n.program=program; n.startTime=start;
-            n.endTime=start+0.25; n.amplitude=amplitude; m.mRawNotes.push_back(n);
+            n.endTime=start+0.25; n.amplitude=amplitude; notes.push_back(n);
         }
-        p.setStateToPopulatedAudioAndMidiRegions();
-        m.refreshPostProcessing();
+        populate(p, std::move(notes));
     }
     static std::vector<NoteEvent> raw(NeuralNoteAudioProcessor& p) { return p.getTranscriptionManager()->mRawNotes; }
+    static std::uint64_t retryRevision(NeuralNoteAudioProcessor& p) {
+        return p.getTranscriptionManager()->mRetryHistory.getRevision();
+    }
+    static void retryOperation(NeuralNoteAudioProcessor& p, TranscriptionManager::RetryOperation op) {
+        p.getTranscriptionManager()->mRetryOperation = op;
+    }
     static void batchOwned(NeuralNoteAudioProcessor& p, bool owned) {
         auto& q = p.getBatchQueueController();
         q.stopTimer();
         if (owned) { q.mActive.emplace(); q.mActive->jobId="fixture-active"; }
         else q.mActive.reset();
+    }
+};
+
+// Narrow test seam at the dispatcher's production manager-call boundary. It records the validated
+// request without starting a worker; production leaves the override empty.
+struct McpBridgeTestAccess
+{
+    using RetryStartOverride = McpBridgeDispatcher::RetryStartOverride;
+
+    static void setRetryStartOverride(McpBridgeDispatcher& inDispatcher, RetryStartOverride inOverride) {
+        inDispatcher.mRetryStartOverride = std::move(inOverride);
     }
 };
 
@@ -580,6 +609,9 @@ static void testProcessorBridgeWiring()
 
     if (ok)
     {
+        checkTrue(proc.getMcpEndpoint()->socketPath()
+                      == NNFileUtils::getNeuralNoteDirectory().getChildFile("mcp_bridge.sock").getFullPathName().toStdString(),
+                  "processor endpoint uses private test storage");
         // 7b. Second call is a no-op, still true
         bool ok2 = proc.enableMcpBridge();
         checkTrue(ok2, "enableMcpBridge second call is no-op");
@@ -588,8 +620,17 @@ static void testProcessorBridgeWiring()
         checkTrue(proc.getMcpEndpoint() != nullptr, "getMcpEndpoint non-null");
         checkTrue(proc.getMcpEndpoint()->isEnabled(), "getMcpEndpoint is enabled");
 
-        // Explicit shutdown before processor destruction to avoid teardown race.
+        {
+            NeuralNoteAudioProcessor contender;
+            checkTrue(!contender.enableMcpBridge(), "second processor refuses occupied private endpoint");
+        }
+        checkTrue(proc.getMcpEndpoint()->isEnabled()
+                      && juce::File(juce::String(proc.getMcpEndpoint()->socketPath())).exists(),
+                  "failed contender teardown preserves original endpoint");
+
         proc.getMcpEndpoint()->shutdown();
+        checkTrue(!juce::File(juce::String(proc.getMcpEndpoint()->socketPath())).exists(),
+                  "processor shutdown removes only private endpoint");
     }
 }
 
@@ -645,6 +686,838 @@ static bool waitUntil(const std::function<bool()>& predicate, int ms = 1500)
 static void pumpCallbacks()
 {
     juce::MessageManager::getInstance()->runDispatchLoopUntil(30);
+}
+
+// ── 8. Correction diagnostics ──────────────────────────────────────────────
+
+struct RetryRunnerHarness
+{
+    std::atomic<bool> started {false};
+    std::atomic<bool> release {false};
+    bool ignoreCancel = false;
+    RegionRetryController::RunStatus status = RegionRetryController::RunStatus::Succeeded;
+    std::string error;
+    std::vector<NoteEvent> notes;
+
+    RegionRetryController::Runner makeRunner()
+    {
+        return [this](const RegionRetry::CropPlan&,
+                      const InstrumentPresetSettings::Settings&,
+                      const std::vector<msl::InstrumentGroup>&,
+                      const std::atomic<bool>& cancel,
+                      std::vector<NoteEvent>& outNotes,
+                      std::string& outError) {
+            started.store(true);
+
+            while (!release.load() && !cancel.load())
+                juce::Thread::sleep(2);
+
+            if (!ignoreCancel && cancel.load())
+                return RegionRetryController::RunStatus::Cancelled;
+
+            outNotes = notes;
+            outError = error;
+            return status;
+        };
+    }
+};
+
+static RegionRetry::CropPlan deterministicRetryCrop()
+{
+    RegionRetry::CropPlan crop;
+    crop.valid = true;
+    crop.selection = {0.0, 1.0};
+    crop.requestedContext = {0.0, 1.0};
+    crop.effectiveContext = {0.0, 1.0};
+    crop.firstSample = 0;
+    crop.lastSampleExclusive = 48000;
+    crop.numSamples = 48000;
+    crop.sampleRate = 48000.0;
+    crop.originSeconds = 0.0;
+    return crop;
+}
+
+static juce::var retryErrorData(const std::string& response)
+{
+    auto error = getError(response);
+    auto* errorObj = error.getDynamicObject();
+    return errorObj ? errorObj->getProperty("data") : juce::var();
+}
+
+static bool sameNoteValues(const std::vector<NoteEvent>& inA, const std::vector<NoteEvent>& inB)
+{
+    if (inA.size() != inB.size())
+        return false;
+
+    for (std::size_t i = 0; i < inA.size(); ++i)
+    {
+        if (inA[i].pitch != inB[i].pitch || inA[i].program != inB[i].program
+            || std::bit_cast<std::uint64_t>(inA[i].startTime) != std::bit_cast<std::uint64_t>(inB[i].startTime)
+            || std::bit_cast<std::uint64_t>(inA[i].endTime) != std::bit_cast<std::uint64_t>(inB[i].endTime)
+            || std::bit_cast<std::uint64_t>(inA[i].amplitude) != std::bit_cast<std::uint64_t>(inB[i].amplitude))
+            return false;
+    }
+
+    return true;
+}
+
+static bool sameNoteFields(const NoteEvent& inA, const NoteEvent& inB)
+{
+    return inA.pitch == inB.pitch && inA.program == inB.program
+           && std::bit_cast<std::uint64_t>(inA.startTime) == std::bit_cast<std::uint64_t>(inB.startTime)
+           && std::bit_cast<std::uint64_t>(inA.endTime) == std::bit_cast<std::uint64_t>(inB.endTime)
+           && std::bit_cast<std::uint64_t>(inA.amplitude) == std::bit_cast<std::uint64_t>(inB.amplitude);
+}
+
+static const NoteEvent* findNote(const std::vector<NoteEvent>& inNotes, int inPitch, int inProgram)
+{
+    for (const NoteEvent& note: inNotes)
+        if (note.pitch == inPitch && note.program == inProgram)
+            return &note;
+    return nullptr;
+}
+
+static NoteEvent scopedFixtureNote(double inStart, double inEnd, int inPitch, int inProgram, float inAmplitude)
+{
+    NoteEvent note;
+    note.startTime = inStart;
+    note.endTime = inEnd;
+    note.pitch = inPitch;
+    note.program = inProgram;
+    note.amplitude = inAmplitude;
+    return note;
+}
+
+static juce::File writeScopedRetryWav(const juce::String& inName)
+{
+    constexpr double sample_rate = 16000.0;
+    constexpr double seconds = 4.0;
+
+    const juce::File file =
+        juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile(inName);
+    file.deleteFile();
+
+    std::vector<float> samples(static_cast<std::size_t>(std::llround(sample_rate * seconds)), 0.0f);
+    for (std::size_t i = static_cast<std::size_t>(std::llround(sample_rate * 0.5)); i < samples.size(); ++i)
+        samples[i] = 0.4f;
+
+    juce::WavAudioFormat format;
+    std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream>(file);
+    auto writer = format.createWriterFor(stream,
+                                         juce::AudioFormatWriterOptions()
+                                             .withSampleRate(sample_rate)
+                                             .withNumChannels(1)
+                                             .withBitsPerSample(16));
+    if (writer == nullptr)
+        return {};
+
+    juce::AudioBuffer<float> buffer(1, static_cast<int>(samples.size()));
+    std::copy(samples.begin(), samples.end(), buffer.getWritePointer(0));
+    writer->writeFromAudioSampleBuffer(buffer, 0, buffer.getNumSamples());
+    writer.reset();
+
+    return file;
+}
+
+static std::optional<RegionRetry::ScopeGroupReport> findScopeReport(
+    const juce::var& inReports, msl::InstrumentGroup inGroup)
+{
+    const auto* reports = inReports.getArray();
+    if (reports == nullptr)
+        return std::nullopt;
+
+    for (const auto& report: *reports)
+    {
+        if (static_cast<int>(report["group_id"]) == static_cast<int>(inGroup))
+        {
+            RegionRetry::ScopeGroupReport stored;
+            stored.group = inGroup;
+            stored.replaceableCount = static_cast<std::size_t>(static_cast<int>(report["replaceable_count"]));
+            stored.removedCount = static_cast<std::size_t>(static_cast<int>(report["removed_count"]));
+            stored.insertedCount = static_cast<std::size_t>(static_cast<int>(report["inserted_count"]));
+            stored.ignoredCandidateCount =
+                static_cast<std::size_t>(static_cast<int>(report["ignored_candidate_count"]));
+            stored.wouldEmpty = static_cast<bool>(report["would_empty"]);
+            stored.zeroResult = static_cast<bool>(report["zero_result"]);
+            return stored;
+        }
+    }
+
+    return std::nullopt;
+}
+
+static juce::MemoryBlock fileBytes(const juce::File& inFile)
+{
+    juce::MemoryBlock bytes;
+    inFile.loadFileAsData(bytes);
+    return bytes;
+}
+
+static void testScopedRetryMcp()
+{
+    std::fprintf(stderr, "\n=== Scoped retry through MCP ===\n");
+
+    NeuralNoteAudioProcessor proc;
+    McpBridgeDispatcher dispatcher(proc);
+    auto* manager = proc.getTranscriptionManager();
+    auto& controller = manager->getRegionRetryController();
+
+    struct RetryRoute
+    {
+        RegionRetry::SourceInterval selection;
+        double contextSeconds = 0.0;
+        std::vector<msl::InstrumentGroup> conditioning;
+        RegionRetry::ReplacementScope scope;
+    };
+
+    std::vector<RetryRoute> routes;
+    McpBridgeTestAccess::setRetryStartOverride(
+        dispatcher,
+        [&routes](const RegionRetry::SourceInterval& inSelection,
+                  double inContextSeconds,
+                  const std::vector<msl::InstrumentGroup>& inConditioning,
+                  const RegionRetry::ReplacementScope& inScope,
+                  std::string&) {
+            routes.push_back({inSelection, inContextSeconds, inConditioning, inScope});
+            return true;
+        });
+
+    InstrumentSelection::set(proc.getValueTree(),
+                             {msl::InstrumentGroup::ElectricBass, msl::InstrumentGroup::AcousticPiano});
+
+    auto expectRejected = [&](const char* inArguments, const char* inLabel) {
+        const auto before = routes.size();
+        const auto response = call(dispatcher, "prepare_region_retry", inArguments);
+        checkTrue(hasErrorCode(response, -32602), inLabel);
+        checkTrue(routes.size() == before, (std::string(inLabel) + " never reaches the manager").c_str());
+    };
+
+    // Legacy omission keeps the historic all-instrument scope and the current conditioning.
+    {
+        const auto response = call(dispatcher, "prepare_region_retry",
+                                   R"({"start_secs":0.5,"end_secs":2.0,"context_secs":1.25})");
+        checkTrue(getError(response).isVoid(), "prepare_region_retry omission succeeds");
+        checkTrue(routes.size() == 1, "omission reaches the manager exactly once");
+        if (routes.size() == 1)
+        {
+            checkTrue(routes[0].selection.start == 0.5 && routes[0].selection.end == 2.0,
+                      "omission preserves the selection");
+            checkTrue(routes[0].contextSeconds == 1.25, "omission preserves context");
+            checkTrue(routes[0].conditioning
+                          == std::vector<msl::InstrumentGroup> {msl::InstrumentGroup::AcousticPiano,
+                                                                msl::InstrumentGroup::ElectricBass},
+                      "omission passes the current conditioning");
+            checkTrue(routes[0].scope.mode == RegionRetry::ReplacementScope::Mode::AllInstruments
+                          && routes[0].scope.groups.empty(),
+                      "omission remains all-instrument replacement");
+        }
+    }
+
+    // Explicit all.
+    {
+        const auto response = call(dispatcher, "prepare_region_retry",
+                                   R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"all"}})");
+        checkTrue(getError(response).isVoid(), "explicit all succeeds");
+        checkTrue(routes.size() == 2
+                      && routes[1].scope.mode == RegionRetry::ReplacementScope::Mode::AllInstruments
+                      && routes[1].scope.groups.empty(),
+                  "explicit all reaches the manager as all-instrument replacement");
+    }
+
+    // Selected: unsorted duplicates are normalized by ReplacementScope::selected.
+    {
+        const auto response = call(
+            dispatcher, "prepare_region_retry",
+            R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":[8,0,8]}})");
+        checkTrue(getError(response).isVoid(), "selected scope succeeds");
+        checkTrue(routes.size() == 3, "selected scope reaches the manager exactly once");
+        if (routes.size() == 3)
+        {
+            checkTrue(routes[2].scope.mode == RegionRetry::ReplacementScope::Mode::SelectedInstruments,
+                      "selected scope keeps its mode");
+            checkTrue(routes[2].scope.groups
+                          == std::vector<msl::InstrumentGroup> {msl::InstrumentGroup::AcousticPiano,
+                                                                msl::InstrumentGroup::ElectricBass},
+                      "selected scope sorts and deduplicates IDs");
+            checkTrue(routes[2].conditioning
+                          == std::vector<msl::InstrumentGroup> {msl::InstrumentGroup::AcousticPiano,
+                                                                msl::InstrumentGroup::ElectricBass},
+                      "selected scope keeps current conditioning unchanged");
+        }
+    }
+
+    // Automatic/empty conditioning permits any valid selected group.
+    {
+        InstrumentSelection::clear(proc.getValueTree());
+        const auto response = call(
+            dispatcher, "prepare_region_retry",
+            R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":[0]}})");
+        checkTrue(getError(response).isVoid(), "selected scope with Automatic conditioning succeeds");
+        checkTrue(routes.size() == 4 && routes[3].conditioning.empty()
+                      && routes[3].scope.groups == std::vector<msl::InstrumentGroup> {msl::InstrumentGroup::AcousticPiano},
+                  "Automatic conditioning is passed through without changing the scope");
+        InstrumentSelection::set(proc.getValueTree(),
+                                 {msl::InstrumentGroup::ElectricBass, msl::InstrumentGroup::AcousticPiano});
+    }
+
+    // Every malformed category is a -32602 and never reaches the manager.
+    expectRejected("null", "arguments null rejected");
+    expectRejected("[]", "arguments array rejected");
+    expectRejected(R"("text")", "arguments string rejected");
+    expectRejected("true", "arguments boolean rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"bogus":1})", "unknown top-level field rejected");
+    expectRejected(R"({"start_secs":true,"end_secs":2.0})", "boolean start rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":false})", "boolean end rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"context_secs":true})", "boolean context rejected");
+    expectRejected(R"({"start_secs":"0.5","end_secs":2.0})", "string start rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":null})", "null end rejected");
+    expectRejected(R"({"start_secs":[0.5],"end_secs":2.0})", "array start rejected");
+    expectRejected(R"({"start_secs":1e400,"end_secs":2.0})", "non-finite start rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":null})", "null scope rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":[]})", "array scope rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":"all"})", "string scope rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":true})", "boolean scope rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":1})", "number scope rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{}})", "missing mode rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"bogus"}})",
+                   "unknown mode rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":true}})",
+                   "non-string mode rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"all","x":1}})",
+                   "unknown nested field rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"all","group_ids":[]}})",
+                   "group_ids with all rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected"}})",
+                   "selected without group_ids rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":null}})",
+                   "null group_ids rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":{}}})",
+                   "object group_ids rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":0}})",
+                   "non-array group_ids rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":[]}})",
+                   "empty selected list rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":[true]}})",
+                   "boolean group ID rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":[1.5]}})",
+                   "fractional group ID rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":["0"]}})",
+                   "string group ID rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":[-1]}})",
+                   "negative group ID rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":[255]}})",
+                   "unknown group ID rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":[37]}})",
+                   "unsupported group ID rejected");
+    expectRejected(R"({"start_secs":0.5,"end_secs":2.0,"replacement_scope":{"mode":"selected","group_ids":[null]}})",
+                   "null group ID rejected");
+
+    // Discovery advertises the same schema as the Python companion.
+    {
+        const auto init = getResult(dispatcher.makeInitializeResponse(juce::var(1)));
+        auto* tools = init["capabilities"]["tools"].getDynamicObject();
+        checkTrue(tools != nullptr && tools->getProperties().size() == 28,
+                  "discovery keeps the 28-tool surface");
+        const auto prepare = tools ? tools->getProperty("prepare_region_retry") : juce::var();
+        const auto schema = prepare["inputSchema"];
+        const auto scope = schema["properties"]["replacement_scope"];
+        const auto groupIdsSchema = scope["properties"]["group_ids"];
+        checkTrue(schema["type"].toString() == "object"
+                      && !static_cast<bool>(schema["additionalProperties"]),
+                  "prepare schema is a closed object");
+        checkTrue(scope["type"].toString() == "object"
+                      && !static_cast<bool>(scope["additionalProperties"]),
+                  "scope schema is a closed object");
+        checkTrue(scope["properties"]["mode"]["enum"].size() == 2
+                      && scope["properties"]["mode"]["enum"][0].toString() == "all"
+                      && scope["properties"]["mode"]["enum"][1].toString() == "selected",
+                  "scope mode enum is all/selected");
+        checkTrue(groupIdsSchema["type"].toString() == "array"
+                      && static_cast<int>(groupIdsSchema["items"]["type"].toString() == "integer")
+                      && static_cast<int>(groupIdsSchema["minItems"]) == 1,
+                  "scope group_ids schema requires integer IDs");
+        checkTrue(!groupIdsSchema.getDynamicObject()->hasProperty("uniqueItems")
+                      && groupIdsSchema["description"].toString().containsIgnoreCase("duplicate"),
+                  "scope schema advertises duplicate normalization rather than rejection");
+        checkTrue(schema["required"].size() == 2, "prepare schema still requires start/end");
+        checkTrue(prepare["description"].toString().containsIgnoreCase("conditioning"),
+                  "prepare description separates scope from conditioning");
+    }
+
+    // ── Real manager composition and review through the dispatcher ─────────────
+    McpBridgeTestAccess::setRetryStartOverride(dispatcher, {});
+
+    const juce::File audio = writeScopedRetryWav(
+        "nn_mcp_scoped_retry_" + juce::String(static_cast<juce::int64>(juce::Time::currentTimeMillis())) + ".wav");
+    checkTrue(audio.existsAsFile(), "scoped retry fixture audio exists");
+    proc.prepareToPlay(48000.0, 512);
+    checkTrue(proc.getSourceAudioManager()->onFileDrop(audio),
+              "scoped retry fixture audio loads");
+    auto* source = proc.getSourceAudioManager();
+
+    const std::vector<NoteEvent> baseline {
+        scopedFixtureNote(0.10, 0.30, 62, 0, 0.20f),   // before the selection
+        scopedFixtureNote(0.60, 0.90, 60, 0, 0.50f),   // selected piano, emptied
+        scopedFixtureNote(0.90, 1.20, 40, 33, 0.30f),  // selected bass, replaced
+        scopedFixtureNote(1.50, 1.70, 64, 24, 0.40f),  // out-of-scope acoustic guitar
+        scopedFixtureNote(2.00, 2.20, 38, 128, 0.65f), // out-of-scope drums
+    };
+    McpSettingsTestAccess::populate(proc, baseline);
+
+    const auto scope = RegionRetry::ReplacementScope::selected(
+        {msl::InstrumentGroup::AcousticPiano,
+         msl::InstrumentGroup::ElectricBass,
+         msl::InstrumentGroup::Violin});
+    checkTrue(scope.has_value(), "the MCP scoped fixture has a valid selected scope");
+
+    const std::vector<NoteEvent> candidate {
+        scopedFixtureNote(1.00, 1.25, 41, 33, 0.55f),  // in-scope bass replacement
+        scopedFixtureNote(1.55, 1.65, 65, 24, 0.45f),  // out-of-scope guitar candidate
+        scopedFixtureNote(2.05, 2.15, 39, 128, 0.70f), // out-of-scope drum candidate
+        scopedFixtureNote(2.30, 2.40, 70, 27, 0.60f),  // unnamed program candidate
+    };
+
+    const RegionRetry::CropPlan crop = RegionRetry::planCrop(
+        {0.5, 3.0}, RegionRetry::DEFAULT_CONTEXT_SECONDS, TRANSCRIPTION_SAMPLE_RATE,
+        source->getNumSamplesDownAcquired());
+    checkTrue(crop.valid, "the MCP scoped retry crop is valid");
+
+    controller.setRunner(
+        [&candidate](const RegionRetry::CropPlan&,
+                     const InstrumentPresetSettings::Settings&,
+                     const std::vector<msl::InstrumentGroup>&,
+                     const std::atomic<bool>&,
+                     std::vector<NoteEvent>& outNotes,
+                     std::string&) {
+            outNotes = candidate;
+            return RegionRetryController::RunStatus::Succeeded;
+        });
+
+    auto waitForComposition = [&] {
+        return waitUntil([&] {
+            manager->timerCallback();
+            return manager->getRegionRetryComposition().valid;
+        });
+    };
+    auto waitForControllerReview = [&] {
+        return waitUntil([&] {
+            controller.poll();
+            return controller.isReviewing();
+        });
+    };
+
+    std::string startError;
+    checkTrue(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano,
+                                          msl::InstrumentGroup::ElectricBass},
+                               *scope, "", McpSettingsTestAccess::retryRevision(proc),
+                               source->getSourceGeneration(), &startError),
+              ("the scoped retry starts with an injected runner: " + startError).c_str());
+    checkTrue(waitForComposition(), "the scoped candidate reaches a valid composition");
+
+    const auto baselineNotes = manager->getNoteEventVector();
+    const auto midiBaseline = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                  .getNonexistentChildFile("nn_mcp_scoped_baseline", ".mid");
+    const auto midiRefused = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                 .getNonexistentChildFile("nn_mcp_scoped_refused", ".mid");
+    const auto midiAccepted = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                  .getNonexistentChildFile("nn_mcp_scoped_accepted", ".mid");
+    const auto midiUndone = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                .getNonexistentChildFile("nn_mcp_scoped_undone", ".mid");
+    const auto midiRejected = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                  .getNonexistentChildFile("nn_mcp_scoped_rejected", ".mid");
+    auto exportTo = [&](const juce::File& inFile) {
+        return getError(call(dispatcher, "export_midi",
+                             "{\"path\":\"" + inFile.getFullPathName() + "\"}")).isVoid();
+    };
+    checkTrue(exportTo(midiBaseline), "the scoped baseline exports");
+
+    const auto candidateResponse = call(dispatcher, "get_candidate");
+    checkTrue(getError(candidateResponse).isVoid(), "scoped get_candidate succeeds");
+    const auto candidateResult = getResult(candidateResponse);
+    const auto candidateHandle = candidateResult["candidate_handle"];
+    checkTrue(candidateResult["operation"].toString() == "model_retry",
+              "scoped candidate reports the model retry operation");
+    checkTrue(candidateResult["replacement_scope"]["mode"].toString() == "selected"
+                  && candidateResult["replacement_scope"]["group_ids"].size() == 3
+                  && static_cast<int>(candidateResult["replacement_scope"]["group_ids"][0]) == 0
+                  && static_cast<int>(candidateResult["replacement_scope"]["group_ids"][1]) == 8
+                  && static_cast<int>(candidateResult["replacement_scope"]["group_ids"][2]) == 9,
+              "get_candidate reports the normalized selected scope");
+    checkTrue(static_cast<bool>(candidateResult["requires_empty_removal_confirmation"]),
+              "get_candidate reports the per-group empty-removal confirmation");
+    checkTrue(static_cast<int>(candidateResult["ignored_by_scope_count"]) == 3,
+              "get_candidate counts every out-of-scope candidate, including unnamed programs");
+
+    const auto piano = findScopeReport(candidateResult["scope_group_reports"],
+                                      msl::InstrumentGroup::AcousticPiano);
+    const auto guitar = findScopeReport(candidateResult["scope_group_reports"],
+                                       msl::InstrumentGroup::AcousticGuitar);
+    const auto bass = findScopeReport(candidateResult["scope_group_reports"],
+                                     msl::InstrumentGroup::ElectricBass);
+    const auto violin = findScopeReport(candidateResult["scope_group_reports"],
+                                       msl::InstrumentGroup::Violin);
+    const auto drums = findScopeReport(candidateResult["scope_group_reports"],
+                                      msl::InstrumentGroup::Drums);
+    checkTrue(piano && piano->replaceableCount == 1 && piano->removedCount == 1
+                  && piano->insertedCount == 0 && piano->ignoredCandidateCount == 0
+                  && piano->wouldEmpty && !piano->zeroResult,
+              "piano report asks for confirmation");
+    checkTrue(guitar && guitar->replaceableCount == 1 && guitar->removedCount == 0
+                  && guitar->insertedCount == 0 && guitar->ignoredCandidateCount == 1
+                  && !guitar->wouldEmpty && guitar->zeroResult,
+              "out-of-scope guitar report protects its baseline and counts ignored notes");
+    checkTrue(bass && bass->replaceableCount == 1 && bass->removedCount == 1
+                  && bass->insertedCount == 1 && bass->ignoredCandidateCount == 0
+                  && !bass->wouldEmpty && !bass->zeroResult,
+              "bass report records its replacement");
+    checkTrue(violin && violin->replaceableCount == 0 && violin->removedCount == 0
+                  && violin->insertedCount == 0 && violin->ignoredCandidateCount == 0
+                  && !violin->wouldEmpty && violin->zeroResult,
+              "empty selected violin group keeps its zero report");
+    checkTrue(drums && drums->replaceableCount == 1 && drums->removedCount == 0
+                  && drums->insertedCount == 0 && drums->ignoredCandidateCount == 1
+                  && !drums->wouldEmpty && drums->zeroResult,
+              "out-of-scope drums report protects the kit and counts the ignored hit");
+    checkTrue(candidateResult["scope_group_reports"].size() == 5,
+              "reports contain named groups only, with no invented unnamed entry");
+
+    // Pagination changes only the notes array, never the composition totals/reports.
+    const auto totalNoteCount = static_cast<int>(candidateResult["note_count"]);
+    const auto pagedResponse = call(dispatcher, "get_candidate",
+                                    R"({"start_secs":0.0,"end_secs":0.05,"max_count":1})");
+    const auto pagedResult = getResult(pagedResponse);
+    checkTrue(getError(pagedResponse).isVoid(), "paged scoped get_candidate succeeds");
+    checkTrue(pagedResult["notes"].size() == 0
+                  && static_cast<int>(pagedResult["note_count"]) == totalNoteCount
+                  && static_cast<int>(pagedResult["ignored_by_scope_count"]) == 3
+                  && pagedResult["scope_group_reports"].size() == 5
+                  && static_cast<bool>(pagedResult["requires_empty_removal_confirmation"]),
+              "pagination preserves candidate counts and reports");
+
+    checkTrue(sameNoteValues(manager->getNoteEventVector(), baselineNotes),
+              "review leaves accepted notes unchanged");
+    const auto baselineBytes = fileBytes(midiBaseline);
+    checkTrue(baselineBytes.getSize() > 14
+                  && std::memcmp(baselineBytes.getData(), "MThd", 4) == 0,
+              "baseline MIDI is a readable standard MIDI file");
+
+    // Unconfirmed per-group emptying is refused and names only the emptied group.
+    {
+        const auto response = call(dispatcher, "accept_candidate",
+                                   "{\"candidate_handle\":" + candidateHandle.toString()
+                                       + ",\"confirm_empty_removal\":false}");
+        const auto error = getError(response);
+        checkTrue(hasErrorCode(response, -32000), "unconfirmed scoped acceptance keeps -32000");
+        const auto message = error["message"].toString();
+        checkTrue(message.contains("Piano"), "unconfirmed refusal names the emptied piano");
+        checkTrue(!message.contains("Bass"), "unconfirmed refusal does not name the retained bass");
+        checkTrue(!message.contains("Drums"), "unconfirmed refusal does not name protected drums");
+        checkTrue(sameNoteValues(manager->getNoteEventVector(), baselineNotes),
+                  "unconfirmed refusal changes no accepted note");
+        checkTrue(exportTo(midiRefused), "the refused scoped state exports");
+        checkTrue(fileBytes(midiBaseline) == fileBytes(midiRefused),
+                  "unconfirmed refusal leaves MIDI byte-identical");
+    }
+
+    // Confirmed acceptance commits through the manager.
+    checkTrue(getError(call(dispatcher, "accept_candidate",
+                            "{\"candidate_handle\":" + candidateHandle.toString()
+                                + ",\"confirm_empty_removal\":true}")).isVoid(),
+              "confirmed scoped acceptance succeeds");
+
+    const auto accepted = manager->getNoteEventVector();
+    checkTrue(findNote(accepted, 60, 0) == nullptr, "the emptied piano is gone");
+    checkTrue(findNote(accepted, 40, 33) == nullptr, "the old bass note is replaced");
+    const auto* newBass = findNote(accepted, 41, 33);
+    checkTrue(newBass && newBass->startTime == 1.00 && newBass->endTime == 1.25,
+              "the in-scope bass replacement is committed");
+    const auto* acceptedGuitar = findNote(accepted, 64, 24);
+    const auto* acceptedDrums = findNote(accepted, 38, 128);
+    const auto* beforeSelection = findNote(accepted, 62, 0);
+    checkTrue(acceptedGuitar && sameNoteFields(*acceptedGuitar, baseline[3]),
+              "out-of-scope guitar retains pitch, program, timing and amplitude");
+    checkTrue(acceptedDrums && sameNoteFields(*acceptedDrums, baseline[4]),
+              "out-of-scope drums retain pitch, program, timing and amplitude");
+    checkTrue(beforeSelection && sameNoteFields(*beforeSelection, baseline[0]),
+              "a protected note outside the selection is byte-identical");
+    checkTrue(findNote(accepted, 65, 24) == nullptr && findNote(accepted, 39, 128) == nullptr
+                  && findNote(accepted, 70, 27) == nullptr,
+              "ignored out-of-scope candidate notes never enter the arrangement");
+    checkTrue(exportTo(midiAccepted), "the accepted scoped arrangement exports");
+    checkTrue(fileBytes(midiAccepted) != fileBytes(midiBaseline),
+              "confirmed scoped acceptance changes MIDI");
+
+    // Undo restores the exact baseline/MIDI.
+    checkTrue(getError(call(dispatcher, "undo_last_correction")).isVoid(),
+              "scoped undo succeeds");
+    checkTrue(sameNoteValues(manager->getNoteEventVector(), baseline),
+              "undo restores every baseline note field exactly");
+    checkTrue(exportTo(midiUndone), "the undone scoped arrangement exports");
+    checkTrue(fileBytes(midiUndone) == fileBytes(midiBaseline),
+              "undo restores byte-identical MIDI");
+
+    // Reject leaves accepted notes and MIDI untouched.
+    checkTrue(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano,
+                                          msl::InstrumentGroup::ElectricBass},
+                               *scope, "", McpSettingsTestAccess::retryRevision(proc),
+                               source->getSourceGeneration(), &startError),
+              ("the second scoped retry starts: " + startError).c_str());
+    checkTrue(waitForComposition(), "the second scoped candidate is reviewed");
+    const auto rejectedResponse = call(dispatcher, "reject_candidate");
+    checkTrue(getError(rejectedResponse).isVoid(), "scoped reject succeeds");
+    checkTrue(sameNoteValues(manager->getNoteEventVector(), baseline),
+              "reject leaves accepted notes unchanged");
+    checkTrue(exportTo(midiRejected), "the rejected scoped state exports");
+    checkTrue(fileBytes(midiRejected) == fileBytes(midiBaseline),
+              "reject leaves MIDI byte-identical");
+
+    // Stale-source guard: a controller fixture started from an old source generation is refused
+    // during accept validation, before any note or MIDI change.
+    checkTrue(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano},
+                               *scope, "", McpSettingsTestAccess::retryRevision(proc),
+                               source->getSourceGeneration() + 1, &startError),
+              ("the stale-source fixture starts: " + startError).c_str());
+    checkTrue(waitForControllerReview(), "the stale-source fixture reaches controller review");
+    {
+        const auto response = call(dispatcher, "accept_candidate", "{}");
+        checkTrue(hasErrorCode(response, -32000), "stale source keeps -32000");
+        checkTrue(getError(response)["message"].toString().containsIgnoreCase("audio changed"),
+                  "stale source refusal is actionable");
+        checkTrue(sameNoteValues(manager->getNoteEventVector(), baseline),
+                  "stale source refusal changes no accepted note");
+    }
+    waitUntil([&] { manager->timerCallback(); return !controller.isWorkerActive(); });
+
+    // Stale-range guard: a reviewed fixture whose saved range no longer matches the state tree is
+    // refused through the same manager validation.
+    InstrumentPresetSettings::Settings staleSettings;
+    staleSettings.range.enabled = true;
+    staleSettings.range.minimum = 40;
+    staleSettings.range.maximum = 80;
+    checkTrue(controller.start(crop, staleSettings, {msl::InstrumentGroup::AcousticPiano},
+                               *scope, "", McpSettingsTestAccess::retryRevision(proc),
+                               source->getSourceGeneration(), &startError),
+              ("the stale-settings fixture starts: " + startError).c_str());
+    checkTrue(waitForControllerReview(), "the stale-settings fixture reaches controller review");
+    {
+        const auto response = call(dispatcher, "accept_candidate", "{}");
+        checkTrue(hasErrorCode(response, -32000), "stale settings keeps -32000");
+        checkTrue(getError(response)["message"].toString().containsIgnoreCase("range changed"),
+                  "stale settings refusal is actionable");
+        checkTrue(sameNoteValues(manager->getNoteEventVector(), baseline),
+                  "stale settings refusal changes no accepted note");
+    }
+    waitUntil([&] { manager->timerCallback(); return !controller.isWorkerActive(); });
+
+    for (const auto& file: {midiBaseline, midiRefused, midiAccepted, midiUndone, midiRejected})
+        file.deleteFile();
+    audio.deleteFile();
+}
+
+static void testCorrectionDiagnostics()
+{
+    std::fprintf(stderr, "\n=== Correction diagnostics ===\n");
+
+    NeuralNoteAudioProcessor proc;
+    McpBridgeDispatcher dispatcher(proc);
+    auto* manager = proc.getTranscriptionManager();
+    auto& controller = manager->getRegionRetryController();
+
+    auto status = [&] { return getResult(call(dispatcher, "get_status")); };
+    auto waitForState = [&](RegionRetryController::State inState) {
+        return waitUntil([&] {
+            controller.poll();
+            return controller.getState() == inState;
+        });
+    };
+    auto checkDiagnostics = [&](const juce::var& inData,
+                                const char* inState,
+                                const char* inOutcome,
+                                const char* inError,
+                                const char* inOperation,
+                                const char* inLabel) {
+        checkTrue(inData["correction_state"].toString() == inState,
+                  (std::string(inLabel) + " state").c_str());
+        checkTrue(inData["correction_outcome"].toString() == inOutcome,
+                  (std::string(inLabel) + " outcome").c_str());
+        checkTrue(inData["correction_error"].toString() == inError,
+                  (std::string(inLabel) + " error").c_str());
+        checkTrue(inData["correction_operation"].toString() == inOperation,
+                  (std::string(inLabel) + " operation").c_str());
+    };
+
+    // Initial idle: no transaction has run, so no operation is named.
+    checkDiagnostics(status(), "idle", "none", "", "", "initial status");
+    {
+        const auto response = call(dispatcher, "get_candidate");
+        checkTrue(hasErrorCode(response, -32000), "idle get_candidate keeps -32000");
+        checkTrue(retryErrorData(response).isVoid(),
+                  "non-failed get_candidate keeps its generic error payload");
+    }
+
+    // A real accepted/raw fixture lets us prove a later correction failure mutates neither notes nor MIDI.
+    McpSettingsTestAccess::populate(proc);
+    const auto rawBefore = McpSettingsTestAccess::raw(proc);
+    const auto notesBefore = juce::JSON::toString(getResult(call(dispatcher, "get_notes")));
+    const auto midiBefore = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                .getNonexistentChildFile("nn_mcp_retry_before", ".mid");
+    const auto midiAfter = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                               .getNonexistentChildFile("nn_mcp_retry_after", ".mid");
+    auto exportTo = [&](const juce::File& inFile) {
+        return getError(call(dispatcher, "export_midi",
+                             "{\"path\":\"" + inFile.getFullPathName() + "\"}")).isVoid();
+    };
+    checkTrue(exportTo(midiBefore), "fixture exports before the correction failure");
+
+    // Running, then a returned worker failure with a known message.
+    McpSettingsTestAccess::retryOperation(proc, TranscriptionManager::RetryOperation::ModelRetry);
+    RetryRunnerHarness returning;
+    returning.status = RegionRetryController::RunStatus::Failed;
+    returning.error = "worker exploded";
+    controller.setRunner(returning.makeRunner());
+
+    std::string startError;
+    checkTrue(controller.start(deterministicRetryCrop(), {}, {}, {}, "", 0, 0, &startError),
+              "deterministic retry starts");
+    checkTrue(waitUntil([&] { return returning.started.load(); }), "worker reached its injected runner");
+    checkDiagnostics(status(), "running", "none", "", "model_retry", "running status");
+    {
+        const auto response = call(dispatcher, "get_candidate");
+        checkTrue(hasErrorCode(response, -32000), "running get_candidate keeps the generic app error");
+        checkTrue(retryErrorData(response).isVoid(), "running get_candidate has no failure payload");
+    }
+
+    returning.release.store(true);
+    checkTrue(waitForState(RegionRetryController::State::Idle), "returned failure reaches idle");
+    auto failedStatus = status();
+    checkDiagnostics(failedStatus, "idle", "failed", "worker exploded", "model_retry", "returned failure");
+    checkTrue(juce::JSON::toString(status()) == juce::JSON::toString(failedStatus),
+              "repeated status is stable after failure");
+
+    {
+        const auto response = call(dispatcher, "get_candidate");
+        checkTrue(hasErrorCode(response, -32000), "failed get_candidate keeps -32000");
+        checkTrue(getError(response)["message"].toString() == "worker exploded",
+                  "failed get_candidate returns the actionable worker message");
+        checkDiagnostics(retryErrorData(response), "idle", "failed", "worker exploded",
+                         "model_retry", "failed get_candidate data");
+    }
+
+    // A rejected start must preserve the previous failure and its operation label.
+    checkTrue(!controller.start(RegionRetry::CropPlan {}, {}, {}, {}, "", 0, 0, &startError),
+              "invalid crop start is rejected");
+    checkDiagnostics(status(), "idle", "failed", "worker exploded", "model_retry",
+                     "status after rejected start");
+
+    // A thrown runner exception is reported through the same failed outcome.
+    controller.setRunner([&](const RegionRetry::CropPlan&,
+                             const InstrumentPresetSettings::Settings&,
+                             const std::vector<msl::InstrumentGroup>&,
+                             const std::atomic<bool>&,
+                             std::vector<NoteEvent>&,
+                             std::string&) -> RegionRetryController::RunStatus {
+        throw std::runtime_error("exception boom");
+    });
+    checkTrue(controller.start(deterministicRetryCrop(), {}, {}, {}, "", 0, 0, &startError),
+              "throwing retry starts");
+    checkTrue(waitForState(RegionRetryController::State::Idle), "thrown exception reaches idle");
+    checkDiagnostics(status(), "idle", "failed", "exception boom", "model_retry", "thrown exception");
+
+    const auto rawAfter = McpSettingsTestAccess::raw(proc);
+    checkTrue(sameNoteValues(rawBefore, rawAfter), "correction failure leaves raw notes untouched");
+    checkTrue(juce::JSON::toString(getResult(call(dispatcher, "get_notes"))) == notesBefore,
+              "correction failure leaves accepted/inspected notes untouched");
+    checkTrue(exportTo(midiAfter), "fixture exports after the correction failure");
+
+    if (midiBefore.existsAsFile() && midiAfter.existsAsFile())
+    {
+        juce::MemoryBlock beforeBytes;
+        juce::MemoryBlock afterBytes;
+        midiBefore.loadFileAsData(beforeBytes);
+        midiAfter.loadFileAsData(afterBytes);
+        checkTrue(beforeBytes == afterBytes, "correction failure leaves MIDI byte-identical");
+    }
+    else
+    {
+        checkTrue(false, "correction failure MIDI comparison has both files");
+    }
+
+    // Cancellation is its own outcome, not a failed correction.
+    McpSettingsTestAccess::retryOperation(proc, TranscriptionManager::RetryOperation::ModelRetry);
+    RetryRunnerHarness cancelling;
+    cancelling.status = RegionRetryController::RunStatus::Succeeded;
+    controller.setRunner(cancelling.makeRunner());
+    checkTrue(controller.start(deterministicRetryCrop(), {}, {}, {}, "", 0, 0, &startError),
+              "cancellable retry starts");
+    checkTrue(waitUntil([&] { return cancelling.started.load(); }), "cancelling worker started");
+    controller.cancel();
+    checkTrue(waitForState(RegionRetryController::State::Idle), "cancelled worker reaches idle");
+    checkDiagnostics(status(), "idle", "cancelled", "", "model_retry", "cancelled status");
+    {
+        const auto response = call(dispatcher, "get_candidate");
+        checkTrue(hasErrorCode(response, -32000), "cancelled get_candidate keeps -32000");
+        checkTrue(retryErrorData(response).isVoid(), "cancelled get_candidate has no failure payload");
+    }
+
+    // Successful recovery into review, then accepted and rejected outcomes.
+    McpSettingsTestAccess::retryOperation(proc, TranscriptionManager::RetryOperation::TimingRefinement);
+    RetryRunnerHarness reviewing;
+    reviewing.status = RegionRetryController::RunStatus::Succeeded;
+    reviewing.notes = {NoteEvent {.startTime = 0.1, .endTime = 0.5, .pitch = 60, .amplitude = 0.5}};
+    reviewing.release.store(true);
+    controller.setRunner(reviewing.makeRunner());
+    checkTrue(controller.start(deterministicRetryCrop(), {}, {}, {}, "", 0, 0, &startError),
+              "successful retry starts");
+    checkTrue(waitForState(RegionRetryController::State::Reviewing), "successful retry reaches review");
+    checkDiagnostics(status(), "reviewing", "none", "", "timing_refinement", "reviewing status");
+    {
+        const auto response = call(dispatcher, "get_candidate");
+        checkTrue(getError(response).isVoid(), "reviewing get_candidate succeeds");
+        const auto result = getResult(response);
+        checkTrue(result["operation"].toString() == "timing_refinement",
+                  "reviewing get_candidate reports its operation");
+    }
+    controller.markAccepted();
+    checkDiagnostics(status(), "idle", "accepted", "", "timing_refinement", "accepted status");
+
+    McpSettingsTestAccess::retryOperation(proc, TranscriptionManager::RetryOperation::Dynamics);
+    reviewing.release.store(true);
+    reviewing.status = RegionRetryController::RunStatus::Succeeded;
+    controller.setRunner(reviewing.makeRunner());
+    checkTrue(controller.start(deterministicRetryCrop(), {}, {}, {}, "", 0, 0, &startError),
+              "dynamics retry starts");
+    checkTrue(waitForState(RegionRetryController::State::Reviewing), "dynamics retry reaches review");
+    checkDiagnostics(status(), "reviewing", "none", "", "dynamics", "dynamics reviewing status");
+    controller.reject();
+    checkDiagnostics(status(), "idle", "rejected", "", "dynamics", "rejected status");
+
+    // An explicit manager clear during the worker must not let its stale failure reappear.
+    McpSettingsTestAccess::retryOperation(proc, TranscriptionManager::RetryOperation::ModelRetry);
+    RetryRunnerHarness stale;
+    stale.ignoreCancel = true;
+    stale.status = RegionRetryController::RunStatus::Failed;
+    stale.error = "stale error";
+    controller.setRunner(stale.makeRunner());
+    checkTrue(controller.start(deterministicRetryCrop(), {}, {}, {}, "", 0, 0, &startError),
+              "stale-completion retry starts");
+    checkTrue(waitUntil([&] { return stale.started.load(); }), "stale-completion worker started");
+    manager->clear();
+    checkDiagnostics(status(), "idle", "none", "", "", "status after manager clear");
+    stale.release.store(true);
+    checkTrue(waitUntil([&] {
+                  manager->timerCallback();
+                  return !controller.isWorkerActive();
+              }), "stale worker is reaped after clear");
+    manager->timerCallback();
+    checkDiagnostics(status(), "idle", "none", "", "", "status after stale completion");
+    {
+        const auto response = call(dispatcher, "get_candidate");
+        checkTrue(hasErrorCode(response, -32000), "cleared get_candidate keeps the generic app error");
+        checkTrue(retryErrorData(response).isVoid(), "stale failure never creates a payload");
+    }
+
+    midiBefore.deleteFile();
+    midiAfter.deleteFile();
 }
 
 static void testEndpointRobustness()
@@ -774,6 +1647,32 @@ static int serveSettingsFixture(const juce::File& directory)
 
 int main(int argc, char** argv)
 {
+    // Keep every default service (queue, profiles, settings, logs and socket) away from the
+    // running app. HOME/CFFIXED_USER_HOME do not reliably redirect JUCE paths on macOS.
+    struct TestStorage
+    {
+        juce::File directory;
+        TestStorage()
+        {
+            char pattern[] = "/tmp/nn-mcp-tests-XXXXXX";
+            const char* created = ::mkdtemp(pattern);
+            if (created == nullptr) throw std::runtime_error("Cannot create private MCP test storage");
+            directory = juce::File(juce::String(created));
+            NNFileUtils::setNeuralNoteDirectoryForTests(directory);
+        }
+        ~TestStorage() { directory.deleteRecursively(); }
+    } storage;
+
+    if (argc == 2 && std::string(argv[1]) == "--device-listing-shutdown")
+    {
+        {
+            juce::ScopedJuceInitialiser_GUI scopedInit;
+            ComputeDevices::prepare();
+        }
+        checkTrue(ComputeDevices::tryGet() != nullptr, "device listing finished before JUCE shutdown returned");
+        return gFailed == 0 ? 0 : 1;
+    }
+
     // JUCE message manager is needed for processor construction.
     juce::ScopedJuceInitialiser_GUI scopedInit;
 
@@ -789,6 +1688,8 @@ int main(int argc, char** argv)
     testAppGuardErrors();
     testBatchQueue();
     testInstrumentTools();
+    testCorrectionDiagnostics();
+    testScopedRetryMcp();
     testEndpointLifecycle();
     testEndpointRobustness();
     testProcessorBridgeWiring();

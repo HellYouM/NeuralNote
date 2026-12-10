@@ -5,16 +5,35 @@
 #include "NNFileUtils.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 #include "ModelManifest.h"
 
 namespace NNFileUtils
 {
 
+#if defined(NEURALNOTE_TEST_STORAGE)
+namespace { juce::File testDirectory; }
+
+void setNeuralNoteDirectoryForTests(const juce::File& inDirectory)
+{
+    if (!inDirectory.isDirectory() || testDirectory != juce::File {})
+        throw std::logic_error("Configure test storage once, before using NeuralNote services");
+    testDirectory = inDirectory;
+}
+#endif
+
 juce::File getNeuralNoteDirectory()
 {
+#if defined(NEURALNOTE_TEST_STORAGE)
+    // Fail closed: a test runner that forgets setup must never use the user's data.
+    if (testDirectory == juce::File {})
+        throw std::logic_error("NeuralNote test storage has not been configured");
+    return testDirectory;
+#else
     return juce::File::getSpecialLocation(juce::File::SpecialLocationType::userApplicationDataDirectory)
         .getChildFile("NeuralNote");
+#endif
 }
 
 juce::File getModelsDirectory()

@@ -33,14 +33,28 @@ namespace
         return devices;
     }
 
+    struct ListingShutdown final : juce::DeletedAtShutdown
+    {
+        explicit ListingShutdown(std::shared_future<std::vector<msl::Device>> inFuture)
+            : future(std::move(inFuture)) {}
+
+        ~ListingShutdown() override { future.wait(); }
+
+        std::shared_future<std::vector<msl::Device>> future;
+    };
+
     /**
-     * A copy per caller: a shared_future is safe across threads only through separate copies. The
-     * static's destructor waits for the listing, so it cannot outlive the plugin binary.
+     * A copy per caller: a shared_future is safe across threads only through separate copies.
+     * Join at JUCE shutdown, before C++ static teardown. Waiting only in the static future's
+     * destructor is too late: GPU backend statics created by the worker can be destroyed first.
      */
     std::shared_future<std::vector<msl::Device>> listing()
     {
-        static const std::shared_future<std::vector<msl::Device>> future =
-            std::async(std::launch::async, listDevices).share();
+        static const std::shared_future<std::vector<msl::Device>> future = [] {
+            auto pending = std::async(std::launch::async, listDevices).share();
+            new ListingShutdown(pending); // Owned and deleted by JUCE before backend static teardown.
+            return pending;
+        }();
         return future;
     }
 

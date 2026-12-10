@@ -265,7 +265,10 @@ TOOL_DEFS: list[types.Tool] = [
         name="get_status",
         description=(
             "Get app state, loaded source, transcription progress and "
-            "correction/batch state."
+            "correction/batch state. Correction diagnostics include "
+            "correction_state, correction_outcome, correction_error and "
+            "correction_operation; a failed correction is still a successful "
+            "status call."
         ),
         inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
     ),
@@ -359,9 +362,12 @@ TOOL_DEFS: list[types.Tool] = [
     types.Tool(
         name="prepare_region_retry",
         description=(
-            "Start a model retry on a selected passage. "
-            "Runs inference asynchronously; poll get_status.correction_state "
-            "for 'reviewing', then call get_candidate."
+            "Start a model retry on a selected passage, optionally replacing only "
+            "selected instrument groups. The replacement scope does not change "
+            "inference conditioning; selected groups must be part of nonempty "
+            "conditioning. Omit it for all instruments. Runs inference "
+            "asynchronously; poll get_status.correction_state for 'reviewing', "
+            "then call get_candidate."
         ),
         inputSchema={
             "type": "object",
@@ -369,6 +375,42 @@ TOOL_DEFS: list[types.Tool] = [
                 "start_secs":   {"type": "number"},
                 "end_secs":     {"type": "number"},
                 "context_secs": {"type": "number", "default": 5.0},
+                "replacement_scope": {
+                    "type": "object",
+                    "description": (
+                        "Omit for all instruments. selected group_ids are named "
+                        "IDs from list_instrument_presets.groups, the same IDs "
+                        "set_instrument_groups accepts; duplicates are sorted "
+                        "and deduplicated."
+                    ),
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["all", "selected"]},
+                        "group_ids": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                            "minItems": 1,
+                            "description": (
+                                "Named instrument-group IDs from "
+                                "list_instrument_presets.groups; duplicates are "
+                                "normalized."
+                            ),
+                        },
+                    },
+                    "required": ["mode"],
+                    "additionalProperties": False,
+                    "allOf": [
+                        {
+                            "if": {"properties": {"mode": {"const": "all"}},
+                                   "required": ["mode"]},
+                            "then": {"not": {"required": ["group_ids"]}},
+                        },
+                        {
+                            "if": {"properties": {"mode": {"const": "selected"}},
+                                   "required": ["mode"]},
+                            "then": {"required": ["group_ids"]},
+                        },
+                    ],
+                },
             },
             "required": ["start_secs", "end_secs"],
             "additionalProperties": False,
@@ -418,7 +460,12 @@ TOOL_DEFS: list[types.Tool] = [
         description=(
             "Return the current candidate proposal when correction_state is "
             "'reviewing'. Returns candidate_handle which must be passed to "
-            "accept_candidate or reject_candidate."
+            "accept_candidate or reject_candidate, plus replacement_scope, "
+            "scope_group_reports, ignored_by_scope_count and "
+            "requires_empty_removal_confirmation for the composed candidate. "
+            "Counts and reports describe the whole candidate regardless of notes "
+            "pagination. If the last correction failed, returns an app error "
+            "with correction_outcome/error/operation in its structured data."
         ),
         inputSchema={
             "type": "object",

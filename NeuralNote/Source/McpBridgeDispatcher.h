@@ -18,6 +18,7 @@
 #else
 
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <utility>
 #include <string>
@@ -25,6 +26,7 @@
 
 #include <JuceHeader.h>
 #include "NoteEvent.h"
+#include "RegionRetry.h"
 
 class NeuralNoteAudioProcessor;
 
@@ -124,6 +126,16 @@ private:
     static juce::var _serializeNotes(const std::vector<NoteEvent>& inNotes,
                                      double inStartSecs, double inEndSecs,
                                      int inMaxCount);
+
+    // Test-only seam at the production manager call boundary. Null in production; tests use it to
+    // verify the validated selection, current conditioning and replacement scope without inference.
+    using RetryStartOverride = std::function<bool(const RegionRetry::SourceInterval&,
+                                                  double,
+                                                  const std::vector<msl::InstrumentGroup>&,
+                                                  const RegionRetry::ReplacementScope&,
+                                                  std::string&)>;
+    RetryStartOverride mRetryStartOverride;
+    friend struct McpBridgeTestAccess;
 
     NeuralNoteAudioProcessor& mProcessor;
 
