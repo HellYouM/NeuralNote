@@ -115,7 +115,13 @@ set(BaseTargetName NeuralNote)
 
 # Set COPY_PLUGIN_AFTER_BUILD to TRUE on Mac and to FALSE on Windows due to permission issues.
 # Not when building for another architecture: native hosts couldn't load the copied plugins.
-if (APPLE AND NEURALNOTE_OSX_ARCH STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR)
+#
+# NEURALNOTE_COPY_PLUGIN_AFTER_BUILD=OFF suppresses the copy for development builds, so building
+# never overwrites the plugins already installed in the user's plugin folders. It defaults to ON,
+# which keeps the release behavior above unchanged.
+option(NEURALNOTE_COPY_PLUGIN_AFTER_BUILD "Copy built plugins into the user's plugin folders after building" ON)
+
+if (APPLE AND NEURALNOTE_OSX_ARCH STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR AND NEURALNOTE_COPY_PLUGIN_AFTER_BUILD)
   set(COPY_PLUGIN_AFTER_BUILD TRUE)
 else ()
   set(COPY_PLUGIN_AFTER_BUILD FALSE)

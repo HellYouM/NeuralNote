@@ -5,6 +5,7 @@
 #include "TranscriptionManager.h"
 #include "PluginProcessor.h"
 #include "NeuralNoteMainView.h"
+#include "InstrumentPresetState.h"
 #include "InstrumentSelection.h"
 #include "NNFileUtils.h"
 #include "NnGlobalSettings.h"
@@ -243,9 +244,12 @@ void TranscriptionManager::_updatePostProcessing()
     jassert(mProcessor->hasTranscription());
 
     if (mProcessor->hasTranscription()) {
-        mPostProcessedNotes = mRawNotes;
-
-        NoteEvent::mergeOverlappingNotesWithSamePitch(mPostProcessedNotes);
+        // Always re-derived from the raw model notes by TranscriptionResult, which also notifies
+        // its listeners: that is how the preset panel's exclusion count follows a streaming
+        // transcription, whose chunks change no value-tree property.
+        const InstrumentPresetSettings::NoteRangeSettings range =
+            InstrumentPresetState::getRangeSettings(mProcessor->getValueTree());
+        mTranscriptionResult.updateFromRawNotes(mRawNotes, range);
 
         // Before the notes reach the scheduler, so no note can arrive at the synth for an
         // instrument that has no player yet. Creating one allocates and touches the list the audio
@@ -253,13 +257,34 @@ void TranscriptionManager::_updatePostProcessing()
         _ensureSynthInstruments();
 
         // After the synth has players for them, so the faders it pushes land somewhere.
-        mProcessor->getInstrumentMixer()->rebuildFromNotes(mPostProcessedNotes);
+        mProcessor->getInstrumentMixer()->rebuildFromNotes(mTranscriptionResult.getNotes());
 
-        // For the synth. A copy, because mPostProcessedNotes is what the piano roll draws and the
-        // scheduler takes ownership of what it is given.
-        auto notes_to_play = mPostProcessedNotes;
+        // For the synth. A copy, because the result's notes are what the piano roll draws and the
+        // scheduler takes ownership of what it is given. Removing a note here is how a range edit
+        // releases a note that is sounding.
+        auto notes_to_play = mTranscriptionResult.getNotes();
         mProcessor->getPlayer()->getSynthController()->setNotes(notes_to_play);
     }
+}
+
+TranscriptionResult& TranscriptionManager::getTranscriptionResult()
+{
+    return mTranscriptionResult;
+}
+
+void TranscriptionManager::refreshPostProcessing()
+{
+    jassert(MessageManager::getInstance()->isThisTheMessageThread());
+
+    // Only a finished transcription can have its range edited in this phase: while one is running
+    // or paused the selection is fixed, and reprocessing would publish a result the engine is still
+    // adding to.
+    if (mProcessor->getState() != PopulatedAudioAndMidiRegions) {
+        return;
+    }
+
+    _updatePostProcessing();
+    _repaintPianoRoll();
 }
 
 void TranscriptionManager::_ensureSynthInstruments()
@@ -274,7 +299,7 @@ void TranscriptionManager::_ensureSynthInstruments()
     // question answerable from the notes alone rather than from a second, driftable record.
     std::array<bool, NUM_INSTRUMENT_IDS> seen {};
 
-    for (const NoteEvent& note: mPostProcessedNotes) {
+    for (const NoteEvent& note: mTranscriptionResult.getNotes()) {
         if (note.program >= 0 && note.program < NUM_INSTRUMENT_IDS) {
             seen[static_cast<std::size_t>(note.program)] = true;
         }
@@ -308,7 +333,7 @@ void TranscriptionManager::_catchUpSynthInstrumentsOnceFontReady()
 
 const std::vector<NoteEvent>& TranscriptionManager::getNoteEventVector() const
 {
-    return mPostProcessedNotes;
+    return mTranscriptionResult.getNotes();
 }
 
 MuscriptorEngine::Progress TranscriptionManager::getTranscriptionProgress() const
@@ -358,7 +383,7 @@ void TranscriptionManager::clear()
     mResumeProgress = 0.0f;
     mDiscardOnStop = false;
     mFinalizedThrough = 0.0;
-    mPostProcessedNotes.clear();
+    mTranscriptionResult.clear();
     mTranscriptionModelSize.reset();
 
     {
@@ -413,7 +438,7 @@ void TranscriptionManager::startTranscription()
     mResumePoint.clear();
     mResumeProgress = 0.0f;
     mFinalizedThrough = 0.0;
-    mPostProcessedNotes.clear();
+    mTranscriptionResult.clear();
 
     // Every instrument this run finds is a new one, and should start at unity and unmuted rather
     // than inherit a fader from whatever was transcribed before.

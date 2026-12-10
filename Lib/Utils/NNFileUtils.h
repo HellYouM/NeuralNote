@@ -29,6 +29,9 @@ juce::File getModelsDirectory();
 /** <NeuralNote>/global.settings, the settings shared by every instance. See NnGlobalSettings. */
 juce::File getGlobalSettingsFile();
 
+/** <NeuralNote>/instrument_profiles.json, the user's saved instrument profiles. See InstrumentProfileStore. */
+juce::File getInstrumentProfilesFile();
+
 /** <NeuralNote>/recordings. */
 juce::File getRecordingsDirectory();
 

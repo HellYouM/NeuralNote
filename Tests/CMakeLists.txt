@@ -7,7 +7,20 @@ juce_generate_juce_header(${PROJECT_NAME})
 file(GLOB_RECURSE SOURCES_TESTS ${CMAKE_CURRENT_LIST_DIR}/../Lib/*.cpp)
 file(GLOB_RECURSE HEADERS_TESTS ${CMAKE_CURRENT_LIST_DIR}/../Lib/*.h)
 
-target_sources(${PROJECT_NAME} PRIVATE Tests.cpp ${SOURCES_TESTS} ${HEADERS_TESTS})
+# The selected-groups encoding, the restore helper and the MIDI exporter live in the application
+# sources. They are small and self-contained (they, NnId, InstrumentPresetSettings and InstrumentInfo
+# only), and the restore and export tests need to run the exact code the plugin does.
+file(GLOB SOURCES_APP
+        ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source/InstrumentInfo.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source/InstrumentSelection.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source/InstrumentPresetState.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source/MidiFile/MidiFileWriter.cpp)
+
+target_sources(${PROJECT_NAME} PRIVATE Tests.cpp ${SOURCES_TESTS} ${HEADERS_TESTS} ${SOURCES_APP})
+
+target_include_directories(${PROJECT_NAME} PRIVATE
+        ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source
+        ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source/MidiFile)
 
 file(GLOB_RECURSE lib_sources LIST_DIRECTORIES true ${CMAKE_CURRENT_LIST_DIR}/../Lib/*)
 
@@ -21,7 +34,11 @@ endforeach ()
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
         JUCE_WEB_BROWSER=0
-        JUCE_USE_CURL=0)
+        JUCE_USE_CURL=0
+        # The transcription result notifies asynchronously through JUCE's message queue, and this
+        # console target has no main loop to run it. Modal loops are off by default; enabling them
+        # is what makes MessageManager::runDispatchLoopUntil available to the notification test.
+        JUCE_MODAL_LOOPS_PERMITTED=1)
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
         juce::juce_audio_utils

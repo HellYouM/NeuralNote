@@ -7,6 +7,8 @@
 
 #include <JuceHeader.h>
 
+#include "InstrumentPresetSettings.h"
+
 namespace NnId
 {
 inline static Identifier ValueId = "value";
@@ -60,8 +62,14 @@ inline static Identifier SoloedId = "SOLOED";
 // --------------- Instrument selection -------------
 // Which instruments the next transcription should look for, as comma-separated msl group ids.
 // Empty lets the model choose. A flat property rather than a child tree, so it rides along with
-// every other property through save, restore and defaulting.
+// every other property through save, restore and defaulting. This stays the canonical engine
+// selection; the preset settings below only remember how it was chosen.
 inline static Identifier SelectedInstrumentGroupsId = "SELECTED_INSTRUMENT_GROUPS";
+
+// The selected preset and its optional melodic output range, as a versioned JSON object. A flat
+// property for the same reason as the group list above. Restoring normalizes it against the
+// restored groups, so an older session with no such property cannot inherit the instance's preset.
+inline static Identifier InstrumentPresetSettingsId = "INSTRUMENT_PRESET_SETTINGS";
 
 // --------------- Transcription --------------------
 // Children of the full state, not of NEURAL_NOTE_STATE, written only by getStateInformation and read
@@ -99,7 +107,8 @@ const std::vector<std::pair<Identifier, var>> OrderedStatePropertiesWithDefault 
     {LoopEnabledId, false},
     {ZoomLevelId, 1.0},
     {VerticalZoomId, -1.0},
-    {SelectedInstrumentGroupsId, String()}};
+    {SelectedInstrumentGroupsId, String()},
+    {InstrumentPresetSettingsId, String(InstrumentPresetSettings::DEFAULT_SERIALIZED)}};
 
 } // namespace NnId
 

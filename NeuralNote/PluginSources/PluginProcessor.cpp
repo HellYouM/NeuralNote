@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "InstrumentPresetState.h"
 
 NeuralNoteAudioProcessor::NeuralNoteAudioProcessor()
     : mAPVTS(*this, nullptr, NnId::ParametersId, ParameterHelpers::createParameterLayout())
@@ -219,8 +220,15 @@ void NeuralNoteAudioProcessor::_updateValueTree(const ValueTree& inNewState)
 
     if (inNewState.isValid()) {
         // Set all properties from inNewState to mValueTree, ignoring extra ones if any.
-        // If less, missing properties will be left as is.
+        // If less, missing properties will be left as is -- except the instrument selection and the
+        // preset settings, which are applied together below from a single normalized read so an
+        // absent property cannot leave this instance's value behind, and so a raw value is never
+        // published before it has been reconciled with its groups.
         for (const auto& [prop_id, default_val]: NnId::OrderedStatePropertiesWithDefault) {
+            if (prop_id == NnId::SelectedInstrumentGroupsId || prop_id == NnId::InstrumentPresetSettingsId) {
+                continue;
+            }
+
             if (inNewState.hasProperty(prop_id)) {
                 mValueTree.setProperty(prop_id, inNewState.getProperty(prop_id), nullptr);
             }
@@ -233,6 +241,10 @@ void NeuralNoteAudioProcessor::_updateValueTree(const ValueTree& inNewState)
             mValueTree.removeChild(mValueTree.getChildWithName(NnId::InstrumentMixerId), nullptr);
             mValueTree.appendChild(saved_mixer.createCopy(), nullptr);
         }
+
+        // The canonical groups and the normalized preset settings, applied together. Shared with
+        // the tests, and the same code the restore path runs.
+        InstrumentPresetState::applyRestoredState(mValueTree, inNewState);
     } else {
         jassertfalse;
     }

@@ -11,6 +11,7 @@
 #include <JuceHeader.h>
 #include "MuscriptorEngine.h"
 #include "TranscriptionConstants.h"
+#include "TranscriptionResult.h"
 
 class NeuralNoteAudioProcessor;
 class NeuralNoteMainView;
@@ -61,6 +62,21 @@ public:
 
     /** @return Whether the current transcription has been asked to stop. */
     bool isCancelRequested() const;
+
+    /**
+     * The published post-processed result: the notes the UI draws, plays and exports, with the
+     * range's exclusion count. Republished per decoded chunk and on restore, completion and
+     * finished-result range edits. Listen to it for a status refresh while a transcription
+     * streams, which changes the count without writing any setting. Message thread.
+     */
+    TranscriptionResult& getTranscriptionResult();
+
+    /**
+     * Re-derives the played, drawn and exported notes from the raw ones and repaints, without
+     * running inference. What a finished-transcription range edit calls. A no-op while a
+     * transcription is incomplete, where the range cannot be edited in this phase. Message thread.
+     */
+    void refreshPostProcessing();
 
     void clear();
 
@@ -175,7 +191,10 @@ private:
     // How far mRawNotes is complete; see getFinalizedThrough.
     double mFinalizedThrough = 0.0;
 
-    std::vector<NoteEvent> mPostProcessedNotes;
+    // The post-processed result, republished for the UI, the mixer, the synth and the exporter.
+    // Publishing also notifies its listeners, which is how the preset panel's exclusion count
+    // follows a streaming transcription.
+    TranscriptionResult mTranscriptionResult;
 
     // Written by the job, then published by mJobFinished.
     MuscriptorEngine::Outcome mJobOutcome = MuscriptorEngine::Outcome::Success;

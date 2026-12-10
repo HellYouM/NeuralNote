@@ -41,6 +41,23 @@ const String load_audio = "Load an audio file";
 
 const String add_instrument = "Restrict the transcription to chosen instruments";
 
+const String instrument_preset =
+    "Instrument preset | Restricts what the model listens for on the next transcription";
+
+const String instrument_preset_locked =
+    "Instrument is fixed once a transcription exists. Clear the transcription to choose another";
+
+const String limit_range =
+    "Limit output note range | An output filter over the transcribed notes, not a model search limit. "
+    "Drums are never removed";
+
+const String range_min = "Lowest MIDI note kept. Inclusive, 0 to 127";
+
+const String range_max = "Highest MIDI note kept. Inclusive, 0 to 127";
+
+const String range_not_for_drums =
+    "Drum key numbers name pieces of a kit, not a melodic register, so the pitch range does not apply";
+
 const String export_tempo = "Set export tempo for midi file";
 
 const String source_audio_level = "Set source audio level";

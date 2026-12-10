@@ -11,6 +11,7 @@
 
 #include <JuceHeader.h>
 
+#include "InstrumentPresetPanel.h"
 #include "InstrumentStrip.h"
 #include "NnFlatButton.h"
 #include "NnLevelMeter.h"
@@ -84,6 +85,10 @@ private:
 
     juce::Viewport mViewport;
     StripList mStripList;
+
+    // The preset selector and range panel, pinned under the header rather than in the scrolling
+    // strip list: it is a pre-transcription choice, like the header's picker, and has to stay put.
+    InstrumentPresetPanel mPresetPanel;
 
     NnFlatButton mAddButton {"+"};
     NnLevelMeter mMasterMeter {nn::metrics::masterMeterSegs, nn::metrics::masterMeterGap};

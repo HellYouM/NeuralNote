@@ -1,5 +1,7 @@
 #include <JuceHeader.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -8,8 +10,18 @@
 #include <utility>
 #include <vector>
 
+#include "InstrumentPreset.h"
+#include "InstrumentPresetSettings.h"
+#include "InstrumentPresetState.h"
+#include "InstrumentProfile.h"
+#include "InstrumentProfileStore.h"
+#include "InstrumentSelection.h"
+#include "MidiFileWriter.h"
 #include "NoteEvent.h"
+#include "NoteRangeFilter.h"
 #include "NoteScheduler.h"
+#include "TranscriptionResult.h"
+#include "NnId.h"
 #include "PianoRollRange.h"
 #include "SynthEvent.h"
 #include "WaveformBars.h"
@@ -48,6 +60,28 @@ NoteEvent makeNote(double inStart, double inEnd, int inPitch, int inProgram = 0)
     note.amplitude = 100.0 / 127.0;
     note.program = inProgram;
     return note;
+}
+
+/**
+ * Field-by-field note-vector comparison. Not NoteEvent's defaulted operator==, which warns under
+ * -Wfloat-equal; exactlyEqual says the same thing without the warning.
+ */
+bool sameNotes(const std::vector<NoteEvent>& inA, const std::vector<NoteEvent>& inB)
+{
+    if (inA.size() != inB.size()) {
+        return false;
+    }
+
+    for (std::size_t i = 0; i < inA.size(); ++i) {
+        if (inA[i].pitch != inB[i].pitch || inA[i].program != inB[i].program
+            || !juce::exactlyEqual(inA[i].startTime, inB[i].startTime)
+            || !juce::exactlyEqual(inA[i].endTime, inB[i].endTime)
+            || !juce::exactlyEqual(inA[i].amplitude, inB[i].amplitude)) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 // Two arbitrary distinct melodic instruments, and drums, for the multi-instrument tests.
@@ -813,10 +847,1558 @@ void testVisibleBarsCoverTheClipAndStopAtTheAudio()
           "a zero zoom gives nothing rather than dividing by it");
 }
 
+// Instrument presets are a shortcut onto the model's real instrument groups, plus the versioned
+// settings that remember the choice. Batch B has no range filter or selector yet, so what is pinned
+// here is the catalog mapping, the JSON boundary, identity reconciliation, and the restore rule
+// that an older session cannot inherit the instance's preset.
+
+void testPresetCatalogMapsToSupportedGroups()
+{
+    using namespace InstrumentPreset;
+
+    const std::span<const Definition> presets = all();
+
+    check(presets.size() >= 8, "the catalog lists the built-ins plus automatic and custom");
+
+    for (std::size_t i = 0; i < presets.size(); ++i) {
+        check(!presets[i].id.empty(), "every preset has an id");
+        check(!presets[i].label.empty(), "every preset has a label");
+
+        for (std::size_t j = i + 1; j < presets.size(); ++j) {
+            check(presets[i].id != presets[j].id, "preset ids are unique");
+        }
+    }
+
+    check(groupForId(AUTOMATIC_ID) == std::nullopt, "automatic selects no group");
+    check(groupForId(CUSTOM_ID) == std::nullopt, "custom selects no group");
+    check(find("no_such_preset") == nullptr, "an unknown id is not a preset");
+    check(!isBuiltInId(AUTOMATIC_ID) && !isBuiltInId(CUSTOM_ID), "automatic and custom are not group-backed");
+
+    struct Expected {
+        std::string_view id;
+        msl::InstrumentGroup group;
+    };
+
+    const Expected expected[] = {
+        {"electric_bass", msl::InstrumentGroup::ElectricBass},
+        {"clean_electric_guitar", msl::InstrumentGroup::CleanElectricGuitar},
+        {"distorted_electric_guitar", msl::InstrumentGroup::DistortedElectricGuitar},
+        {"acoustic_guitar", msl::InstrumentGroup::AcousticGuitar},
+        {"acoustic_piano", msl::InstrumentGroup::AcousticPiano},
+        {"drums", msl::InstrumentGroup::Drums},
+    };
+
+    const std::span<const msl::InstrumentGroup> known = msl::allInstrumentGroups();
+
+    for (const Expected& candidate: expected) {
+        check(groupForId(candidate.id) == candidate.group, "a built-in maps to its supported group");
+        check(idForGroup(candidate.group) == candidate.id, "and the group maps back to that preset");
+        check(isBuiltInId(candidate.id), "and it counts as a built-in");
+        check(msl::programFor(candidate.group) >= 0, "the group resolves to a real program");
+        check(std::find(known.begin(), known.end(), candidate.group) != known.end(),
+              "and is a group the library actually names");
+    }
+}
+
+void testPresetSettingsRoundTrip()
+{
+    using namespace InstrumentPresetSettings;
+
+    const Settings automatic = defaults();
+    check(automatic.presetId == std::string(InstrumentPreset::AUTOMATIC_ID), "the default preset is automatic");
+    check(!automatic.range.enabled && automatic.range.minimum == 0 && automatic.range.maximum == 127,
+          "with the whole keyboard as a disabled range");
+
+    const std::optional<Settings> from_literal = parse(DEFAULT_SERIALIZED);
+    check(from_literal.has_value() && *from_literal == automatic,
+          "the literal registered as the state default parses to defaults");
+    check(serialize(automatic) == DEFAULT_SERIALIZED, "and serializing defaults reproduces that literal");
+
+    Settings bass;
+    bass.presetId = "electric_bass";
+    bass.range = {true, 28, 55};
+
+    const std::optional<Settings> reparsed = parse(serialize(bass));
+    check(reparsed.has_value() && *reparsed == bass, "a preset and its range survive a round trip");
+
+    // Integral-valued doubles are integers; fractions are not.
+    const auto integral = parse(
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":28.0,"maxMidi":55.0})");
+    check(integral.has_value() && integral->range.minimum == 28 && integral->range.maximum == 55,
+          "an integrally-valued bound is accepted");
+}
+
+void testPresetSettingsRejectBadInput()
+{
+    using namespace InstrumentPresetSettings;
+
+    const char* rejected[] = {
+        "",
+        "not json",
+        "[]",
+        "{}",
+        R"({"schemaVersion":2,"presetId":"automatic","rangeEnabled":false,"minMidi":0,"maxMidi":127})",
+        R"({"schemaVersion":"1","presetId":"automatic","rangeEnabled":false,"minMidi":0,"maxMidi":127})",
+        R"({"schemaVersion":1,"presetId":"no_such_preset","rangeEnabled":false,"minMidi":0,"maxMidi":127})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":"no","minMidi":0,"maxMidi":127})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":0.5,"maxMidi":127})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":-1,"maxMidi":127})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":0,"maxMidi":128})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":60,"maxMidi":40})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":0})",
+    };
+
+    const std::vector<msl::InstrumentGroup> no_groups;
+
+    for (const char* json: rejected) {
+        check(!parse(json).has_value(), "malformed settings are rejected outright");
+
+        const Settings fallback = normalizedForRestore(json, no_groups);
+        check(!fallback.range.enabled, "and a rejected setting cannot leave a range enabled");
+        check(fallback.presetId == std::string(InstrumentPreset::AUTOMATIC_ID),
+              "falling back to automatic when no groups are selected");
+    }
+}
+
+void testPresetSettingsRejectOversizedIntegers()
+{
+    using namespace InstrumentPresetSettings;
+
+    // 2^32 + 1 and 2^32 + 28 used to narrow to 1 and 28 under a 32-bit cast and pass their checks.
+    // Every field is covered, positive and negative.
+    const char* rejected[] = {
+        R"({"schemaVersion":4294967297,"presetId":"automatic","rangeEnabled":false,"minMidi":0,"maxMidi":127})",
+        R"({"schemaVersion":4294967324,"presetId":"automatic","rangeEnabled":false,"minMidi":0,"maxMidi":127})",
+        R"({"schemaVersion":-4294967295,"presetId":"automatic","rangeEnabled":false,"minMidi":0,"maxMidi":127})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":4294967297,"maxMidi":127})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":4294967324,"maxMidi":127})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":-4294967295,"maxMidi":127})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":0,"maxMidi":4294967297})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":0,"maxMidi":4294967324})",
+        R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":0,"maxMidi":-4294967295})",
+    };
+
+    const std::vector<msl::InstrumentGroup> no_groups;
+
+    for (const char* json: rejected) {
+        check(!parse(json).has_value(), "an oversized integer is rejected rather than narrowed");
+        check(!normalizedForRestore(json, no_groups).range.enabled, "and cannot enable a range");
+    }
+
+    // One past the int64 sign point on the low side, and the largest that still fits an int.
+    check(!parse(R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":2147483648,"maxMidi":127})")
+               .has_value(),
+          "an out-of-int bound is rejected");
+    check(parse(
+              R"({"schemaVersion":1,"presetId":"electric_bass","rangeEnabled":true,"minMidi":0,"maxMidi":127})")
+              .has_value(),
+          "an in-int bound is still accepted");
+}
+
+void testPresetIdentityReconciliation()
+{
+    using namespace InstrumentPreset;
+
+    const std::vector<msl::InstrumentGroup> empty;
+    const std::vector<msl::InstrumentGroup> bass = {msl::InstrumentGroup::ElectricBass};
+    const std::vector<msl::InstrumentGroup> piano = {msl::InstrumentGroup::AcousticPiano};
+    const std::vector<msl::InstrumentGroup> bass_and_drums = {msl::InstrumentGroup::ElectricBass,
+                                                              msl::InstrumentGroup::Drums};
+
+    check(reconcileId("electric_bass", empty) == AUTOMATIC_ID, "empty groups display automatic");
+    check(reconcileId("custom", empty) == AUTOMATIC_ID, "even when custom was saved");
+    check(reconcileId("electric_bass", bass) == "electric_bass", "a matching built-in keeps its id");
+    check(reconcileId("acoustic_piano", bass) == CUSTOM_ID, "an id that disagrees with the groups becomes custom");
+    check(reconcileId("custom", bass) == CUSTOM_ID, "a manual selection stays custom");
+    check(reconcileId("automatic", bass) == CUSTOM_ID, "automatic with a group selected is custom");
+    check(reconcileId("electric_bass", bass_and_drums) == CUSTOM_ID, "a multi-group selection is custom");
+
+    check(deriveIdFromGroups(empty) == AUTOMATIC_ID, "no groups derive automatic");
+    check(deriveIdFromGroups(bass) == "electric_bass", "one built-in group derives its preset");
+    check(deriveIdFromGroups(piano) == "acoustic_piano", "a different group derives its own preset");
+    check(deriveIdFromGroups(bass_and_drums) == CUSTOM_ID, "more than one group derives custom");
+}
+
+void testRestoreDerivesPresetSettingsFromGroups()
+{
+    using namespace InstrumentPresetSettings;
+
+    // What the instance happened to have selected before an older session is loaded.
+    Settings restrictive;
+    restrictive.presetId = "distorted_electric_guitar";
+    restrictive.range = {true, 40, 60};
+
+    const std::vector<msl::InstrumentGroup> old_session_groups = {msl::InstrumentGroup::AcousticPiano};
+
+    // An older session saved groups but no preset settings.
+    const Settings migrated = normalizedForRestore("", old_session_groups);
+    check(migrated.presetId == "acoustic_piano", "an old session derives its preset from the restored groups");
+    check(!migrated.range.enabled, "and cannot inherit the instance's enabled range");
+    check(migrated.range != restrictive.range, "so the instance's range is not carried over at all");
+
+    // A new session's own settings come back untouched when they agree with its groups.
+    Settings saved;
+    saved.presetId = "electric_bass";
+    saved.range = {true, 28, 55};
+    const Settings restored = normalizedForRestore(serialize(saved), std::vector {msl::InstrumentGroup::ElectricBass});
+    check(restored == saved, "a matching new session restores its preset and range");
+
+    // A saved preset that disagrees with its restored groups shows custom, keeps its valid range.
+    const std::vector<msl::InstrumentGroup> mismatched = {msl::InstrumentGroup::AcousticGuitar};
+    const Settings reconciled = normalizedForRestore(serialize(saved), mismatched);
+    check(reconciled.presetId == "custom", "a saved id that disagrees with the groups becomes custom");
+    check(reconciled.range == saved.range, "while the validated range is kept");
+}
+
+// The rest of the restore is integration: it runs the same InstrumentPresetState::applyRestoredState
+// the plugin's _updateValueTree calls, on two real ValueTrees, and checks the final groups and
+// preset settings rather than re-deriving what the restore is supposed to do.
+
+juce::ValueTree makeDefaultStateTree()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+
+    for (const auto& [id, default_value]: NnId::OrderedStatePropertiesWithDefault) {
+        tree.setProperty(id, default_value, nullptr);
+    }
+
+    return tree;
+}
+
+/** Records every value a watched property takes, so a test can see intermediate publications. */
+class PropertyChangeRecorder final : public juce::ValueTree::Listener
+{
+public:
+    explicit PropertyChangeRecorder(juce::Identifier inWatched)
+        : mWatched(std::move(inWatched))
+    {
+    }
+
+    void valueTreePropertyChanged(juce::ValueTree& inTree, const juce::Identifier& inProperty) override
+    {
+        if (inProperty == mWatched) {
+            mValues.push_back(inTree.getProperty(inProperty).toString().toStdString());
+        }
+    }
+
+    const std::vector<std::string>& values() const { return mValues; }
+
+private:
+    juce::Identifier mWatched;
+    std::vector<std::string> mValues;
+};
+
+InstrumentPresetSettings::Settings savedPresetSettings(std::string inPresetId,
+                                                       InstrumentPresetSettings::NoteRangeSettings inRange)
+{
+    InstrumentPresetSettings::Settings settings;
+    settings.presetId = std::move(inPresetId);
+    settings.range = inRange;
+    return settings;
+}
+
+void testRestoreAppliesGroupsAndSettingsTogether()
+{
+    using namespace InstrumentPresetSettings;
+
+    // 1. Missing groups and missing preset settings: the instance's old selection must not survive.
+    {
+        juce::ValueTree target = makeDefaultStateTree();
+        Settings restrictive = savedPresetSettings("electric_bass", {true, 40, 60});
+        target.setProperty(NnId::SelectedInstrumentGroupsId,
+                           juce::String(static_cast<int>(msl::InstrumentGroup::ElectricBass)),
+                           nullptr);
+        target.setProperty(NnId::InstrumentPresetSettingsId, juce::String(serialize(restrictive)), nullptr);
+
+        const juce::ValueTree restored(NnId::NeuralNoteStateId);
+        InstrumentPresetState::applyRestoredState(target, restored);
+
+        check(InstrumentSelection::get(target).empty(),
+              "a session with no group property restores as an empty selection");
+        const std::optional<Settings> applied =
+            parse(target.getProperty(NnId::InstrumentPresetSettingsId).toString().toStdString());
+        check(applied.has_value() && applied->presetId == std::string(InstrumentPreset::AUTOMATIC_ID),
+              "with an Automatic preset");
+        check(applied.has_value() && !applied->range.enabled, "and a disabled range");
+    }
+
+    // 2. Saved groups without preset settings: groups kept, preset derived, range disabled.
+    {
+        juce::ValueTree target = makeDefaultStateTree();
+
+        juce::ValueTree restored(NnId::NeuralNoteStateId);
+        restored.setProperty(NnId::SelectedInstrumentGroupsId,
+                             juce::String(static_cast<int>(msl::InstrumentGroup::AcousticPiano)),
+                             nullptr);
+
+        InstrumentPresetState::applyRestoredState(target, restored);
+
+        const std::vector<msl::InstrumentGroup> groups = InstrumentSelection::get(target);
+        check(groups.size() == 1 && groups.front() == msl::InstrumentGroup::AcousticPiano,
+              "the saved group is retained");
+        const std::optional<Settings> applied =
+            parse(target.getProperty(NnId::InstrumentPresetSettingsId).toString().toStdString());
+        check(applied.has_value() && applied->presetId == "acoustic_piano",
+              "and the preset is derived from the restored group");
+        check(applied.has_value() && !applied->range.enabled, "with no inherited range");
+    }
+
+    // 3. Valid new settings: groups and settings both preserved.
+    {
+        juce::ValueTree target = makeDefaultStateTree();
+
+        juce::ValueTree restored(NnId::NeuralNoteStateId);
+        restored.setProperty(NnId::SelectedInstrumentGroupsId,
+                             juce::String(static_cast<int>(msl::InstrumentGroup::ElectricBass)),
+                             nullptr);
+        const Settings saved = savedPresetSettings("electric_bass", {true, 28, 55});
+        restored.setProperty(NnId::InstrumentPresetSettingsId, juce::String(serialize(saved)), nullptr);
+
+        InstrumentPresetState::applyRestoredState(target, restored);
+
+        const std::vector<msl::InstrumentGroup> groups = InstrumentSelection::get(target);
+        check(groups.size() == 1 && groups.front() == msl::InstrumentGroup::ElectricBass,
+              "the saved group is restored");
+        const std::optional<Settings> applied =
+            parse(target.getProperty(NnId::InstrumentPresetSettingsId).toString().toStdString());
+        check(applied.has_value() && *applied == saved, "and the valid preset and range are preserved");
+    }
+
+    // 4. Mismatched preset identity and groups: Custom, groups retained, valid range kept.
+    {
+        juce::ValueTree target = makeDefaultStateTree();
+
+        juce::ValueTree restored(NnId::NeuralNoteStateId);
+        restored.setProperty(NnId::SelectedInstrumentGroupsId,
+                             juce::String(static_cast<int>(msl::InstrumentGroup::AcousticGuitar)),
+                             nullptr);
+        const Settings saved = savedPresetSettings("electric_bass", {true, 40, 80});
+        restored.setProperty(NnId::InstrumentPresetSettingsId, juce::String(serialize(saved)), nullptr);
+
+        InstrumentPresetState::applyRestoredState(target, restored);
+
+        const std::vector<msl::InstrumentGroup> groups = InstrumentSelection::get(target);
+        check(groups.size() == 1 && groups.front() == msl::InstrumentGroup::AcousticGuitar,
+              "the saved group is retained, not overwritten by the preset id");
+        const std::optional<Settings> applied =
+            parse(target.getProperty(NnId::InstrumentPresetSettingsId).toString().toStdString());
+        check(applied.has_value() && applied->presetId == "custom", "a mismatched identity becomes Custom");
+        check(applied.has_value() && applied->range == saved.range, "while the valid range is kept");
+    }
+}
+
+void testRestorePublishesPresetSettingsOnce()
+{
+    using namespace InstrumentPresetSettings;
+
+    juce::ValueTree target = makeDefaultStateTree();
+
+    // The instance holds a restrictive preset; the session has a different group but no settings.
+    const Settings restrictive = savedPresetSettings("electric_bass", {true, 40, 60});
+    target.setProperty(NnId::InstrumentPresetSettingsId, juce::String(serialize(restrictive)), nullptr);
+
+    juce::ValueTree restored(NnId::NeuralNoteStateId);
+    restored.setProperty(NnId::SelectedInstrumentGroupsId,
+                         juce::String(static_cast<int>(msl::InstrumentGroup::AcousticPiano)),
+                         nullptr);
+
+    PropertyChangeRecorder recorder(NnId::InstrumentPresetSettingsId);
+    target.addListener(&recorder);
+
+    InstrumentPresetState::applyRestoredState(target, restored);
+
+    target.removeListener(&recorder);
+
+    check(recorder.values().size() == 1, "preset settings are published exactly once during restore");
+
+    if (!recorder.values().empty()) {
+        const std::optional<Settings> published = parse(recorder.values().front());
+        check(published.has_value() && !published->range.enabled,
+              "and the one published value is already normalized, never the raw saved preset");
+    }
+}
+
+// Saved instrument profiles: the user's own reusable multi-instrument selections, on top of the
+// built-in single-instrument presets. The store is a small versioned JSON file; the pure layer is
+// covered directly, the file layer through temporary locations (never the real user settings).
+
+InstrumentProfile::Profile makeProfile(std::string inId,
+                                      std::string inName,
+                                      std::vector<msl::InstrumentGroup> inGroups)
+{
+    return InstrumentProfile::Profile {std::move(inId), std::move(inName), std::move(inGroups), false};
+}
+
+/** A clean temporary directory per test, so a profile file and its .corrupt backups are isolated. */
+juce::File makeProfileTestDir(const juce::String& inName)
+{
+    const juce::File dir =
+        juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("nn_profile_tests").getChildFile(inName);
+    dir.deleteRecursively();
+    dir.createDirectory();
+    return dir;
+}
+
+void testProfileCatalogNamesAndIds()
+{
+    using namespace InstrumentProfile;
+
+    const std::span<const Profile> factory = factoryProfiles();
+    check(!factory.empty(), "there is at least one factory profile");
+
+    const Profile* song = find(factory, "factory_electric_guitars_bass_drums");
+    check(song != nullptr, "the current-song factory profile is present");
+    check(song != nullptr
+              && song->groups == std::vector {msl::InstrumentGroup::CleanElectricGuitar,
+                                              msl::InstrumentGroup::DistortedElectricGuitar,
+                                              msl::InstrumentGroup::ElectricBass,
+                                              msl::InstrumentGroup::Drums},
+          "and contains exactly the clean/distorted guitars, bass and drums");
+    check(song != nullptr && find(InstrumentProfile::Store {}, song->id) == nullptr,
+          "factory profiles are not part of the user store");
+
+    check(!normalizeName("").has_value(), "an empty name is rejected");
+    check(!normalizeName("   \t\n").has_value(), "a whitespace-only name is rejected");
+    check(normalizeName("  My   Bass  ") == std::optional<std::string>("My Bass"),
+          "a name is trimmed and its inner whitespace collapsed");
+    check(normalizeName("Bass") == std::optional<std::string>("Bass"), "a plain name is unchanged");
+    const std::optional<std::string> bounded = normalizeName(std::string(200, 'x'));
+    check(bounded.has_value() && bounded->size() == MAX_NAME_LENGTH, "a long name is bounded");
+
+    const std::vector<msl::InstrumentGroup> messy = {msl::InstrumentGroup::Drums,
+                                                     msl::InstrumentGroup::Drums,
+                                                     msl::InstrumentGroup::ElectricBass,
+                                                     static_cast<msl::InstrumentGroup>(999)};
+    check(normalizeGroups(messy) == std::vector {msl::InstrumentGroup::ElectricBass, msl::InstrumentGroup::Drums},
+          "duplicates are removed, unsupported groups dropped and the rest sorted");
+
+    const std::vector<Profile> existing = {makeProfile("user_1", "a", {msl::InstrumentGroup::Drums})};
+    check(generateId(existing) == "user_2", "a generated id continues the sequence");
+    check(generateId(std::span<const Profile> {}) == "user_1", "and starts at one on an empty store");
+
+    // A stored id is opaque: a suffix this build cannot represent must be left alone, never parsed
+    // in a way that throws, overflows or invents a number.
+    const std::vector<Profile> enormous = {
+        makeProfile("user_99999999999999999999999999", "huge", {msl::InstrumentGroup::Drums})};
+    check(generateId(enormous) == "user_1", "a suffix too large to represent is ignored, not parsed");
+
+    const std::vector<Profile> maxSuffix = {
+        makeProfile("user_18446744073709551615", "max", {msl::InstrumentGroup::Drums})};
+    check(generateId(maxSuffix) == "user_1", "an overflowing suffix is ignored");
+
+    const std::vector<Profile> atCap = {
+        makeProfile("user_1000000000000000000", "cap", {msl::InstrumentGroup::Drums})};
+    check(generateId(atCap) == "user_1", "a suffix at the cap is ignored rather than incremented");
+
+    const std::vector<Profile> belowCap = {
+        makeProfile("user_999999999999999999", "near", {msl::InstrumentGroup::Drums})};
+    check(generateId(belowCap) == "user_1000000000000000000", "a suffix just below the cap still increments");
+
+    const std::vector<Profile> nonNumeric = {makeProfile("user_abc", "x", {msl::InstrumentGroup::Drums})};
+    check(generateId(nonNumeric) == "user_1", "a non-numeric suffix is ignored");
+
+    const std::vector<Profile> foreign = {makeProfile("factory_elsewhere", "x", {msl::InstrumentGroup::Drums})};
+    check(generateId(foreign) == "user_1", "an id from another namespace is ignored");
+
+    // A hand-written id that collides with a generated spelling must not be handed out twice.
+    const std::vector<Profile> collide = {makeProfile("user_1", "a", {msl::InstrumentGroup::Drums}),
+                                          makeProfile("user_01", "b", {msl::InstrumentGroup::Drums})};
+    check(generateId(collide) == "user_2", "an id that collides under another spelling is skipped");
+}
+
+void testProfileStoreParseRetainsValidEntries()
+{
+    using namespace InstrumentProfile;
+
+    const Store store {CURRENT_SCHEMA_VERSION,
+                       {makeProfile("user_1",
+                                    "Rock",
+                                    {msl::InstrumentGroup::CleanElectricGuitar, msl::InstrumentGroup::ElectricBass}),
+                        makeProfile("user_2", "Kit", {msl::InstrumentGroup::Drums})}};
+    const std::optional<Store> round_tripped = parseStore(serializeStore(store));
+    check(round_tripped.has_value() && *round_tripped == store, "a store survives a JSON round trip");
+
+    const char* rejected[] = {"",
+                              "not json",
+                              "[]",
+                              "{}",
+                              R"({"schemaVersion":1.5,"profiles":[]})",
+                              R"({"schemaVersion":2,"profiles":[]})",
+                              R"({"schemaVersion":"1","profiles":[]})",
+                              R"({"schemaVersion":0,"profiles":[]})",
+                              R"({"schemaVersion":1,"profiles":{}})",
+                              "{\"schemaVersion\":1,\"profiles\":[]"};
+
+    for (const char* text: rejected) {
+        check(!parseStore(text).has_value(), "an unreadable or future store is rejected rather than guessed");
+    }
+
+    const std::optional<Store> no_list = parseStore(R"({"schemaVersion":1})");
+    check(no_list.has_value() && no_list->profiles.empty(), "a versioned file with no list is an empty store");
+
+    const int bass = static_cast<int>(msl::InstrumentGroup::ElectricBass);
+    const int acoustic = static_cast<int>(msl::InstrumentGroup::AcousticGuitar);
+
+    const std::string mixed =
+        juce::String("{\"schemaVersion\":1,\"profiles\":["
+                     "{\"id\":\"user_1\",\"name\":\"  Good  \",\"groups\":[")
+            .toStdString()
+        + std::to_string(bass) + "," + std::to_string(acoustic) + "," + std::to_string(bass)
+        + "]},"
+          "{\"id\":\"\",\"name\":\"NoId\",\"groups\":["
+        + std::to_string(bass)
+        + "]},"
+          "{\"id\":\"user_2\",\"name\":\"NoGroups\",\"groups\":[]},"
+          "{\"id\":\"user_3\",\"name\":\"UnsupportedOnly\",\"groups\":[999]},"
+          "{\"id\":\"factory_electric_guitars_bass_drums\",\"name\":\"Shadow\",\"groups\":["
+        + std::to_string(bass)
+        + "]},"
+          "{\"id\":\"user_1\",\"name\":\"Duplicate\",\"groups\":["
+        + std::to_string(bass)
+        + "]},"
+          "{\"id\":\"user_4\",\"name\":\"BadGroups\",\"groups\":["
+        + std::to_string(bass) + ",\"x\"]},"
+                             "\"not an object\""
+                             "]}";
+
+    const std::optional<Store> parsed = parseStore(mixed);
+    check(parsed.has_value() && parsed->profiles.size() == 1, "only the well-formed entries are kept");
+    check(parsed.has_value() && parsed->profiles.front().id == "user_1"
+              && parsed->profiles.front().name == "Good",
+          "with their id and normalized name");
+    check(parsed.has_value()
+              && parsed->profiles.front().groups
+                     == normalizeGroups(std::vector {msl::InstrumentGroup::AcousticGuitar,
+                                                     msl::InstrumentGroup::ElectricBass}),
+          "and their groups validated, deduplicated and sorted");
+}
+
+void testProfileStoreFileOperations()
+{
+    using namespace InstrumentProfile;
+
+    const juce::File dir = makeProfileTestDir("file_ops");
+    const juce::File file = dir.getChildFile("instrument_profiles.json");
+
+    const InstrumentProfileStore::LoadResult missing = InstrumentProfileStore::load(file);
+    check(!missing.existed && missing.readable && missing.store.profiles.empty(),
+          "a missing file loads as an empty, readable store");
+
+    const InstrumentProfileStore::MutationResult added = InstrumentProfileStore::mutate(file, [](Store& ioStore) {
+        ioStore.profiles.push_back(makeProfile(
+            "user_1", "Bass and drums", {msl::InstrumentGroup::ElectricBass, msl::InstrumentGroup::Drums}));
+        return true;
+    });
+    check(added.ok, "a first save succeeds");
+
+    // A second writer reads fresh inside the lock and appends, rather than overwriting the first.
+    const InstrumentProfileStore::MutationResult appended = InstrumentProfileStore::mutate(file, [](Store& ioStore) {
+        ioStore.profiles.push_back(makeProfile(generateId(ioStore.profiles), "Guitars", {msl::InstrumentGroup::CleanElectricGuitar}));
+        return true;
+    });
+    check(appended.ok, "a concurrent second save succeeds");
+
+    const InstrumentProfileStore::LoadResult reloaded = InstrumentProfileStore::load(file);
+    check(reloaded.readable && reloaded.store.profiles.size() == 2, "both profiles survive the second writer");
+
+    const InstrumentProfileStore::MutationResult renamed = InstrumentProfileStore::mutate(file, [](Store& ioStore) {
+        for (Profile& profile: ioStore.profiles) {
+            if (profile.id == "user_1") {
+                profile.name = "Low end";
+                return true;
+            }
+        }
+        return false;
+    });
+    check(renamed.ok, "a rename writes");
+    check(InstrumentProfileStore::load(file).store.profiles.front().name == "Low end", "and the new name is stored");
+
+    const InstrumentProfileStore::MutationResult noop = InstrumentProfileStore::mutate(file, [](Store&) { return false; });
+    check(noop.ok && InstrumentProfileStore::load(file).store.profiles.size() == 2, "a mutator that changes nothing succeeds without a write");
+
+    // A corrupt file is reported unreadable and is never rewritten merely by loading it.
+    file.replaceWithText("{ this is not valid json");
+    const InstrumentProfileStore::LoadResult corrupt = InstrumentProfileStore::load(file);
+    check(corrupt.existed && !corrupt.readable, "a corrupt file is reported unreadable");
+    check(file.loadFileAsString().startsWith("{ this is not valid"), "and merely loading leaves it untouched");
+
+    const InstrumentProfileStore::MutationResult resurrected =
+        InstrumentProfileStore::mutate(file, [](Store& ioStore) {
+            ioStore.profiles.push_back(makeProfile("user_9", "Fresh", {msl::InstrumentGroup::Drums}));
+            return true;
+        });
+    check(resurrected.ok, "a save over a corrupt file succeeds");
+    check(InstrumentProfileStore::load(file).readable, "and writes a readable store again");
+    check(dir.findChildFiles(juce::File::findFiles, false, "*.corrupt*").size() >= 1,
+          "after copying the unreadable file aside");
+
+    dir.deleteRecursively();
+}
+
+void testProfileStoreFilesystemErrorIsReported()
+{
+    using namespace InstrumentProfile;
+    using namespace InstrumentProfileStore;
+
+    const juce::File dir = makeProfileTestDir("lock_fs_error");
+
+    // A regular file where the store's parent directory should be: creating the lock file beside the
+    // store is impossible, so acquisition must fail deterministically on any filesystem.
+    const juce::File blocker = dir.getChildFile("blocker");
+    blocker.replaceWithText("not a directory");
+    const juce::File file = blocker.getChildFile("instrument_profiles.json");
+
+    const LoadResult blocked_load = load(file);
+    check(!blocked_load.lockAcquired, "a filesystem error is reported as a failed acquisition by load");
+    check(blocked_load.error.isNotEmpty(), "and carries an actionable error");
+    check(blocked_load.store.profiles.empty(), "and nothing is read");
+
+    bool mutator_ran = false;
+    const MutationResult blocked_mutate = mutate(file, [&](Store&) {
+        mutator_ran = true;
+        return true;
+    });
+    check(!blocked_mutate.ok, "a filesystem error fails a mutation");
+    check(!mutator_ran, "and the mutator is never run, so nothing is written");
+    check(blocked_mutate.error.isNotEmpty(), "and the mutation carries an actionable error");
+    check(!file.existsAsFile(), "and no store file was created on the unusable path");
+
+    dir.deleteRecursively();
+}
+
+void testProfileStoreLockContentionAcrossProcesses()
+{
+    using namespace InstrumentProfile;
+    using namespace InstrumentProfileStore;
+
+    const juce::File dir = makeProfileTestDir("lock_contention");
+    const juce::File file = dir.getChildFile("instrument_profiles.json");
+    const juce::File marker = dir.getChildFile("held.marker");
+
+    // Seed the file so we can prove it survives the blocked attempt.
+    const MutationResult seeded = mutate(file, [](Store& ioStore) {
+        ioStore.profiles.push_back(makeProfile("user_1", "Rock", {msl::InstrumentGroup::Drums}));
+        return true;
+    });
+    check(seeded.ok, "a profile is written before the competing process starts");
+
+    // A second process of this same binary takes the lock and holds it (by sleeping inside the
+    // mutator), writing a marker once it holds it. This is real cross-process contention, not a
+    // simulated failure: POSIX record locks do not conflict within one process, so it cannot be
+    // reproduced in-process.
+    juce::StringArray command;
+    command.add(juce::File::getSpecialLocation(juce::File::currentExecutableFile).getFullPathName());
+    command.add("--hold-profile-lock");
+    command.add(file.getFullPathName());
+    command.add("4000");
+    command.add(marker.getFullPathName());
+
+    juce::ChildProcess child;
+    check(child.start(command), "the lock-holder helper process starts");
+
+    bool held = false;
+    for (int attempt = 0; attempt < 500 && !held; ++attempt) {
+        if (marker.existsAsFile()) {
+            held = true;
+        } else {
+            juce::Thread::sleep(20);
+        }
+    }
+    check(held, "the helper process reports that it holds the lock");
+
+    const MutationResult blocked = mutate(file, [](Store&) { return true; });
+    check(!blocked.ok, "a real competing process makes the mutation fail after the timeout");
+    check(blocked.error.isNotEmpty(), "with an actionable error");
+
+    child.waitForProcessToFinish(8000);
+    marker.deleteFile();
+
+    const LoadResult after = load(file);
+    check(after.lockAcquired && after.store.profiles.size() == 1, "the store is unchanged by the blocked attempt");
+
+    const MutationResult recovered = mutate(file, [](Store& ioStore) {
+        ioStore.profiles.push_back(makeProfile("user_2", "Kit", {msl::InstrumentGroup::Drums}));
+        return true;
+    });
+    check(recovered.ok, "normal writes work again once the helper exits");
+    check(load(file).store.profiles.size() == 2, "and the later write landed");
+
+    dir.deleteRecursively();
+}
+
+void testApplyProfilePreservesRangeAndRecordsIdentity()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+
+    InstrumentPresetState::EditPermissions editable;
+    editable.selectionEditable = true;
+    editable.rangeEditable = true;
+
+    InstrumentPresetState::applyRange(tree, {true, 40, 60});
+
+    const std::vector<InstrumentProfile::Profile> available = {
+        makeProfile("user_1",
+                    "Song kit",
+                    {msl::InstrumentGroup::CleanElectricGuitar,
+                     msl::InstrumentGroup::DistortedElectricGuitar,
+                     msl::InstrumentGroup::ElectricBass,
+                     msl::InstrumentGroup::Drums})};
+
+    check(InstrumentPresetState::tryApplyProfile(tree, "user_1", available, editable),
+          "an editable selection accepts a profile");
+
+    const InstrumentPresetSettings::Settings settings = InstrumentPresetState::getSettings(tree);
+    check(InstrumentSelection::get(tree) == available.front().groups,
+          "the profile's groups become the canonical selection");
+    check(settings.presetId == std::string(InstrumentPreset::CUSTOM_ID), "shown as Custom");
+    check(settings.profileId == "user_1" && settings.profileLabel == "Song kit", "with the identity remembered");
+    check(settings.range.enabled && settings.range.minimum == 40 && settings.range.maximum == 60,
+          "and the range left exactly as it was");
+
+    // A locked selection refuses; nothing changes.
+    InstrumentPresetState::applyPreset(tree, "electric_bass");
+    const InstrumentPresetSettings::Settings before = InstrumentPresetState::getSettings(tree);
+    const InstrumentPresetState::EditPermissions locked;
+    check(!InstrumentPresetState::tryApplyProfile(tree, "user_1", available, locked), "a locked selection refuses a profile");
+    check(InstrumentPresetState::getSettings(tree) == before, "leaving the settings untouched");
+    check(InstrumentSelection::get(tree) == std::vector {msl::InstrumentGroup::ElectricBass}, "and the groups untouched");
+
+    check(!InstrumentPresetState::tryApplyProfile(tree, "no_such_profile", available, editable),
+          "an unknown profile id is refused");
+}
+
+void testReconcileProfileIdentity()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+
+    InstrumentPresetState::EditPermissions editable;
+    editable.selectionEditable = true;
+    editable.rangeEditable = true;
+
+    const std::vector<InstrumentProfile::Profile> available = {
+        makeProfile("user_1", "Song kit", {msl::InstrumentGroup::CleanElectricGuitar, msl::InstrumentGroup::ElectricBass})};
+
+    InstrumentPresetState::tryApplyProfile(tree, "user_1", available, editable);
+
+    // Renamed elsewhere: the id stays, the label follows.
+    const std::vector<InstrumentProfile::Profile> renamed = {
+        makeProfile("user_1", "Live kit", {msl::InstrumentGroup::CleanElectricGuitar, msl::InstrumentGroup::ElectricBass})};
+    check(InstrumentPresetState::reconcileProfileIdentity(tree, renamed, true), "a rename is reconciled");
+    check(InstrumentPresetState::getSettings(tree).profileLabel == "Live kit", "and the stored label follows");
+    check(InstrumentPresetState::getSettings(tree).profileId == "user_1", "while the id is kept");
+
+    // The profile's groups changed under the session: fall back to Custom, keep the saved groups.
+    const std::vector<InstrumentProfile::Profile> edited = {makeProfile("user_1", "Live kit", {msl::InstrumentGroup::Drums})};
+    check(InstrumentPresetState::reconcileProfileIdentity(tree, edited, true), "an edit that no longer matches is reconciled");
+    check(InstrumentPresetState::getSettings(tree).profileId.empty()
+              && InstrumentPresetState::getSettings(tree).profileLabel.empty(),
+          "clearing the identity to Custom");
+    check(InstrumentPresetState::getSettings(tree).presetId == std::string(InstrumentPreset::CUSTOM_ID), "still shown as Custom");
+    check(InstrumentSelection::get(tree)
+              == std::vector {msl::InstrumentGroup::CleanElectricGuitar, msl::InstrumentGroup::ElectricBass},
+          "with the saved groups untouched");
+
+    // A manual picker change produces Custom.
+    InstrumentPresetState::tryApplyProfile(tree, "user_1", available, editable);
+    InstrumentSelection::set(tree, {msl::InstrumentGroup::AcousticPiano});
+    check(InstrumentPresetState::reconcileProfileIdentity(tree, available, true), "a manual picker change is reconciled");
+    check(InstrumentPresetState::getSettings(tree).profileId.empty(), "so a manual change shows Custom");
+    check(InstrumentSelection::get(tree) == std::vector {msl::InstrumentGroup::AcousticPiano}, "and the manual groups win");
+
+    // A store that is present but unreadable must not be mistaken for deletion.
+    InstrumentPresetState::tryApplyProfile(tree, "user_1", available, editable);
+    const InstrumentPresetSettings::Settings kept = InstrumentPresetState::getSettings(tree);
+    check(!InstrumentPresetState::reconcileProfileIdentity(tree, std::span<const InstrumentProfile::Profile> {}, false),
+          "an unreadable store leaves the identity alone");
+    check(InstrumentPresetState::getSettings(tree) == kept, "and changes nothing");
+}
+
+void testSaveRenameDeleteProfilesThroughState()
+{
+    const juce::File dir = makeProfileTestDir("state_ops");
+    const juce::File file = dir.getChildFile("instrument_profiles.json");
+
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+
+    const InstrumentPresetState::ProfileMutation empty =
+        InstrumentPresetState::saveSelectionAsProfile(tree, "Nothing", file);
+    check(!empty.ok && !file.existsAsFile(), "saving an empty selection is refused and writes nothing");
+
+    InstrumentSelection::set(tree, {msl::InstrumentGroup::ElectricBass, msl::InstrumentGroup::Drums});
+
+    const InstrumentPresetState::ProfileMutation unnamed =
+        InstrumentPresetState::saveSelectionAsProfile(tree, "   ", file);
+    check(!unnamed.ok && !file.existsAsFile(), "saving without a name is refused");
+
+    const InstrumentPresetState::ProfileMutation saved =
+        InstrumentPresetState::saveSelectionAsProfile(tree, "  My   Song ", file);
+    check(saved.ok && saved.profileId == "user_1", "a valid selection saves with a generated id");
+    check(InstrumentPresetState::getSettings(tree).profileId == "user_1"
+              && InstrumentPresetState::getSettings(tree).profileLabel == "My Song",
+          "and the state records the normalized identity");
+    check(InstrumentPresetState::getSettings(tree).presetId == std::string(InstrumentPreset::CUSTOM_ID), "shown as Custom");
+
+    // A second, same-named profile gets a distinct id rather than colliding.
+    InstrumentSelection::set(tree, {msl::InstrumentGroup::Drums});
+    const InstrumentPresetState::ProfileMutation second =
+        InstrumentPresetState::saveSelectionAsProfile(tree, "My Song", file);
+    check(second.ok && second.profileId != saved.profileId, "a duplicate name is allowed with a distinct id");
+
+    const InstrumentPresetState::ProfileMutation renamed =
+        InstrumentPresetState::renameProfile(saved.profileId, "Lead", file);
+    check(renamed.ok, "a user profile renames");
+    const InstrumentProfileStore::LoadResult stored = InstrumentProfileStore::load(file);
+    const InstrumentProfile::Profile* lead = InstrumentProfile::find(stored.store, saved.profileId);
+    check(lead != nullptr && lead->name == "Lead", "the new name is stored under the same id");
+    check(lead != nullptr
+              && lead->groups == std::vector {msl::InstrumentGroup::ElectricBass, msl::InstrumentGroup::Drums},
+          "and the groups are untouched");
+
+    check(!InstrumentPresetState::renameProfile("factory_electric_guitars_bass_drums", "Nope", file).ok,
+          "a factory profile cannot be renamed");
+    check(!InstrumentPresetState::deleteProfile("factory_electric_guitars_bass_drums", file).ok,
+          "or deleted");
+
+    // Delete the active profile; a session still naming it reconciles to Custom.
+    check(InstrumentPresetState::deleteProfile(second.profileId, file).ok, "a user profile deletes");
+    const InstrumentPresetState::AvailableProfiles available = InstrumentPresetState::availableProfiles(file);
+    check(!available.profiles.empty() && available.storeReadable, "the store still loads");
+    check(InstrumentPresetState::reconcileProfileIdentity(tree, available.profiles, available.storeReadable),
+          "a session naming the deleted profile reconciles");
+    check(InstrumentPresetState::getSettings(tree).profileId.empty(), "to Custom");
+
+    dir.deleteRecursively();
+}
+
+void testProfileIdentitySessionRoundTrip()
+{
+    using namespace InstrumentPresetSettings;
+
+    Settings settings;
+    settings.presetId = std::string(InstrumentPreset::CUSTOM_ID);
+    settings.range = {true, 40, 80};
+    settings.profileId = "user_1";
+    settings.profileLabel = "Song kit";
+    const std::vector<msl::InstrumentGroup> groups = {msl::InstrumentGroup::CleanElectricGuitar,
+                                                      msl::InstrumentGroup::ElectricBass};
+
+    const Settings restored = normalizedForRestore(serialize(settings), groups);
+    check(restored == settings, "a Custom session with a profile identity round-trips intact");
+
+    // An older session that predates profiles has no identity fields, and is still readable.
+    const std::optional<Settings> old_session =
+        parse(R"({"schemaVersion":1,"presetId":"custom","rangeEnabled":true,"minMidi":40,"maxMidi":80})");
+    check(old_session.has_value() && old_session->profileId.empty() && old_session->range.enabled,
+          "an older session without identity fields still loads and keeps its range");
+
+    // An identity on a non-Custom selection (or an empty one) is dropped on restore.
+    Settings inconsistent;
+    inconsistent.presetId = "electric_bass";
+    inconsistent.profileId = "user_1";
+    inconsistent.profileLabel = "Song kit";
+    const Settings cleaned = normalizedForRestore(serialize(inconsistent), std::vector {msl::InstrumentGroup::ElectricBass});
+    check(cleaned.profileId.empty() && cleaned.profileLabel.empty(),
+          "an identity on a non-Custom selection is dropped on restore");
+    check(cleaned.presetId == "electric_bass", "while the built-in id is kept");
+
+    const Settings automatic = normalizedForRestore(serialize(settings), std::span<const msl::InstrumentGroup> {});
+    check(automatic.presetId == std::string(InstrumentPreset::AUTOMATIC_ID) && automatic.profileId.empty(),
+          "an empty selection restores as Automatic with no identity");
+}
+
+// The output-range filter. It is an output filter, not a model constraint, so what matters is that
+// it is exactly reversible, inclusive, order- and field-preserving, and blind to drums.
+
+void testRangeFilterDisabledIsAPassThrough()
+{
+    const std::vector<NoteEvent> notes = {makeNote(0.1, 0.5, 40, PIANO), makeNote(0.2, 0.6, 80, BASS)};
+    const std::vector<NoteEvent> before = notes;
+
+    const InstrumentPresetSettings::NoteRangeSettings disabled;
+    const NoteRangeFilter::NoteRangeResult result = NoteRangeFilter::apply(notes, disabled);
+
+    check(sameNotes(result.notes, notes), "a disabled range returns the same events");
+    check(result.excludedCount == 0, "and excludes nothing");
+    check(sameNotes(notes, before), "and does not touch the input");
+}
+
+void testRangeFilterIsInclusiveAndPreservesFieldsAndOrder()
+{
+    std::vector<NoteEvent> notes = {
+        makeNote(0.10, 0.20, 59, PIANO),
+        makeNote(0.15, 0.25, 60, PIANO),
+        makeNote(0.30, 0.40, 72, BASS),
+        makeNote(0.35, 0.45, 73, BASS),
+    };
+    notes[1].amplitude = 0.42; // Not the fixed default, so field preservation is observable.
+    const std::vector<NoteEvent> before = notes;
+
+    const InstrumentPresetSettings::NoteRangeSettings range {true, 60, 72};
+    const NoteRangeFilter::NoteRangeResult result = NoteRangeFilter::apply(notes, range);
+
+    check(result.notes.size() == 2, "only the in-range notes remain");
+    check(result.excludedCount == 2, "the two out-of-range notes are counted");
+    check(result.notes.front().pitch == 60, "the lower endpoint is inclusive");
+    check(result.notes.back().pitch == 72, "the upper endpoint is inclusive");
+    check(juce::exactlyEqual(result.notes.front().amplitude, 0.42), "retained fields are unchanged");
+    check(juce::exactlyEqual(result.notes.front().startTime, 0.15)
+              && juce::exactlyEqual(result.notes.front().endTime, 0.25),
+          "times are unchanged");
+    check(result.notes.front().program == PIANO, "program is unchanged");
+    check(sameNotes(notes, before), "the input list is untouched");
+    check(result.notes.front().startTime <= result.notes.back().startTime, "chronological order is retained");
+}
+
+void testRangeFilterNeverExcludesDrums()
+{
+    const std::vector<NoteEvent> notes = {
+        makeNote(0.1, 0.11, 38, DRUMS),
+        makeNote(0.2, 0.3, 30, PIANO),
+    };
+
+    const InstrumentPresetSettings::NoteRangeSettings range {true, 60, 72};
+    const NoteRangeFilter::NoteRangeResult result = NoteRangeFilter::apply(notes, range);
+
+    check(result.notes.size() == 1, "the drum survives, the out-of-range melodic note does not");
+    check(result.notes.front().isDrum(), "and it is the drum");
+    check(result.excludedCount == 1, "only the melodic note is counted");
+}
+
+void testRangeFilterHandlesAllExcludedAndIsDeterministic()
+{
+    const std::vector<NoteEvent> notes = {makeNote(0.1, 0.2, 40, PIANO), makeNote(0.3, 0.4, 50, BASS)};
+    const InstrumentPresetSettings::NoteRangeSettings range {true, 60, 72};
+
+    const NoteRangeFilter::NoteRangeResult first = NoteRangeFilter::apply(notes, range);
+    check(first.notes.empty(), "a range covering nothing yields no notes");
+    check(first.excludedCount == notes.size(), "and counts every note as excluded");
+
+    const NoteRangeFilter::NoteRangeResult second = NoteRangeFilter::apply(notes, range);
+    check(sameNotes(second.notes, first.notes) && second.excludedCount == first.excludedCount,
+          "reprocessing the same input is deterministic");
+
+    const NoteRangeFilter::NoteRangeResult restored =
+        NoteRangeFilter::apply(notes, InstrumentPresetSettings::NoteRangeSettings {});
+    check(sameNotes(restored.notes, notes), "disabling the range restores every note without inference");
+    check(restored.excludedCount == 0, "with nothing excluded");
+}
+
+void testRangeSettingsReadFromState()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+
+    check(!InstrumentPresetState::getRangeSettings(tree).enabled, "an absent property reads as disabled");
+
+    InstrumentPresetSettings::Settings settings;
+    settings.presetId = "electric_bass";
+    settings.range = {true, 40, 80};
+    tree.setProperty(NnId::InstrumentPresetSettingsId,
+                     juce::String(InstrumentPresetSettings::serialize(settings)),
+                     nullptr);
+
+    const InstrumentPresetSettings::NoteRangeSettings range = InstrumentPresetState::getRangeSettings(tree);
+    check(range.enabled && range.minimum == 40 && range.maximum == 80, "the stored range is read back");
+
+    tree.setProperty(NnId::InstrumentPresetSettingsId, juce::String("garbage"), nullptr);
+    check(!InstrumentPresetState::getRangeSettings(tree).enabled, "an unreadable property reads as disabled");
+}
+
+// The selector's controller. Every edit goes through SelectedInstrumentGroupsId, so these check the
+// canonical groups alongside the remembered identity and range.
+
+void testApplyPresetWritesGroupAndResetsRange()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+
+    // A restrictive range is already set, as if the user had chosen it for another instrument.
+    InstrumentPresetState::applyRange(tree, {true, 40, 60});
+
+    InstrumentPresetState::applyPreset(tree, "electric_bass");
+
+    check(InstrumentSelection::get(tree) == std::vector {msl::InstrumentGroup::ElectricBass},
+          "the preset writes the canonical group it names");
+
+    const InstrumentPresetSettings::Settings settings = InstrumentPresetState::getSettings(tree);
+    check(settings.presetId == "electric_bass", "and remembers the preset id");
+    check(!settings.range.enabled && settings.range.minimum == 0 && settings.range.maximum == 127,
+          "and resets the range to the catalog default rather than cropping the new instrument");
+}
+
+void testApplyPresetAutomaticClearsGroups()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+    InstrumentSelection::set(tree, {msl::InstrumentGroup::AcousticPiano});
+
+    InstrumentPresetState::applyPreset(tree, std::string(InstrumentPreset::AUTOMATIC_ID));
+
+    check(InstrumentSelection::get(tree).empty(), "automatic clears the group selection");
+
+    const InstrumentPresetSettings::Settings settings = InstrumentPresetState::getSettings(tree);
+    check(settings.presetId == std::string(InstrumentPreset::AUTOMATIC_ID) && !settings.range.enabled,
+          "and reads back as automatic with the range off");
+}
+
+void testApplyPresetCustomKeepsGroupsAndRange()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+    InstrumentSelection::set(tree, {msl::InstrumentGroup::AcousticPiano});
+    InstrumentPresetState::applyRange(tree, {true, 50, 70});
+
+    InstrumentPresetState::applyPreset(tree, std::string(InstrumentPreset::CUSTOM_ID));
+
+    check(InstrumentSelection::get(tree) == std::vector {msl::InstrumentGroup::AcousticPiano},
+          "custom leaves the manual selection alone");
+
+    const InstrumentPresetSettings::Settings settings = InstrumentPresetState::getSettings(tree);
+    check(settings.presetId == std::string(InstrumentPreset::CUSTOM_ID), "and shows as custom");
+    check(settings.range.enabled && settings.range.minimum == 50 && settings.range.maximum == 70,
+          "and keeps the range the user set");
+}
+
+void testApplyRangeKeepsPresetIdentity()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+    InstrumentPresetState::applyPreset(tree, "electric_bass");
+
+    InstrumentPresetState::applyRange(tree, {true, 36, 60});
+
+    const InstrumentPresetSettings::Settings settings = InstrumentPresetState::getSettings(tree);
+    check(settings.presetId == "electric_bass", "a range edit keeps the preset identity");
+    check(settings.range.enabled && settings.range.minimum == 36 && settings.range.maximum == 60,
+          "and writes the new bounds");
+    check(InstrumentSelection::get(tree) == std::vector {msl::InstrumentGroup::ElectricBass},
+          "and does not touch the groups");
+}
+
+void testGetSettingsReconcilesMismatchToCustom()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+    InstrumentSelection::set(tree, {msl::InstrumentGroup::AcousticPiano, msl::InstrumentGroup::Drums});
+
+    InstrumentPresetSettings::Settings saved;
+    saved.presetId = "electric_bass";
+    saved.range = {true, 40, 80};
+    tree.setProperty(NnId::InstrumentPresetSettingsId,
+                     juce::String(InstrumentPresetSettings::serialize(saved)),
+                     nullptr);
+
+    const InstrumentPresetSettings::Settings settings = InstrumentPresetState::getSettings(tree);
+    check(settings.presetId == std::string(InstrumentPreset::CUSTOM_ID),
+          "a saved id that disagrees with the groups reads as custom");
+    check(settings.range.enabled && settings.range.minimum == 40 && settings.range.maximum == 80,
+          "and the range is kept for display");
+}
+
+void testApplyPresetIgnoresUnknownId()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+    InstrumentSelection::set(tree, {msl::InstrumentGroup::ElectricBass});
+    InstrumentPresetState::applyRange(tree, {true, 40, 60});
+
+    InstrumentPresetState::applyPreset(tree, "no_such_preset");
+
+    const InstrumentPresetSettings::Settings settings = InstrumentPresetState::getSettings(tree);
+    check(InstrumentSelection::get(tree) == std::vector {msl::InstrumentGroup::ElectricBass},
+          "an unknown preset id leaves the groups alone");
+    check(settings.range.enabled && settings.range.minimum == 40 && settings.range.maximum == 60,
+          "and leaves the range alone");
+}
+
+// The mutation policy the panel samples immediately before a write. A menu choice or a field commit
+// is delivered asynchronously, so it can arrive after the state locked: these are the refusals.
+
+void testTryApplyPresetRefusesWhenSelectionLocked()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+
+    InstrumentPresetState::EditPermissions editable;
+    editable.selectionEditable = true;
+    editable.rangeEditable = true;
+
+    check(InstrumentPresetState::tryApplyPreset(tree, "electric_bass", editable),
+          "an editable selection accepts a preset");
+    check(InstrumentPresetState::getSettings(tree).presetId == "electric_bass", "and remembers it");
+
+    // The choice is delivered after a transcription started, which locked the selection.
+    const InstrumentPresetState::EditPermissions locked;
+
+    check(!InstrumentPresetState::tryApplyPreset(tree, "acoustic_piano", locked),
+          "a locked selection refuses the delivered choice");
+
+    const InstrumentPresetSettings::Settings settings = InstrumentPresetState::getSettings(tree);
+    check(settings.presetId == "electric_bass", "the refused choice leaves the preset unchanged");
+    check(InstrumentSelection::get(tree) == std::vector {msl::InstrumentGroup::ElectricBass},
+          "and the groups unchanged");
+}
+
+void testTryApplyRangeRefusesWhenLockedDrumsOnlyOrInvalid()
+{
+    juce::ValueTree tree(NnId::NeuralNoteStateId);
+
+    InstrumentPresetState::EditPermissions editable;
+    editable.selectionEditable = true;
+    editable.rangeEditable = true;
+
+    const InstrumentPresetState::EditPermissions locked;
+
+    check(!InstrumentPresetState::tryApplyRange(tree, {true, 40, 60}, locked), "a locked range refuses the edit");
+    check(!InstrumentPresetState::getRangeSettings(tree).enabled, "and nothing is written");
+
+    // A drums-only selection has no melodic output to filter.
+    InstrumentSelection::set(tree, {msl::InstrumentGroup::Drums});
+    check(!InstrumentPresetState::tryApplyRange(tree, {true, 40, 60}, editable),
+          "a drums-only selection refuses the range");
+    check(InstrumentSelection::get(tree) == std::vector {msl::InstrumentGroup::Drums},
+          "and is left untouched");
+
+    // Bounds that are not a sane inclusive range.
+    InstrumentSelection::set(tree, {msl::InstrumentGroup::ElectricBass});
+    check(!InstrumentPresetState::tryApplyRange(tree, {true, 90, 40}, editable), "a reversed pair is refused");
+    check(!InstrumentPresetState::tryApplyRange(tree, {true, -1, 60}, editable), "a below-zero bound is refused");
+    check(!InstrumentPresetState::tryApplyRange(tree, {true, 40, 200}, editable), "an above-127 bound is refused");
+    check(!InstrumentPresetState::getRangeSettings(tree).enabled, "and none of the rejected edits is written");
+
+    check(InstrumentPresetState::tryApplyRange(tree, {true, 40, 60}, editable), "a valid edit is still accepted");
+    check(InstrumentPresetState::getRangeSettings(tree).enabled, "and written");
+}
+
+// A restore has to win over an edit that is typed but not yet committed; otherwise a later focus
+// loss would put the stale text back and overwrite the restored session.
+
+void testRangeFieldModelRestoreDiscardsPendingEdit()
+{
+    InstrumentPresetState::RangeFieldModel model;
+    model.syncFromCommitted({false, 0, 127});
+
+    model.noteEdit(40, 60);
+    check(model.dirty && model.minimum == 40 && model.maximum == 60, "a typed edit is pending");
+
+    // The session is restored while the field still shows the uncommitted edit.
+    model.syncFromCommitted({true, 50, 70});
+
+    check(model.minimum == 50 && model.maximum == 70, "the restored bounds replace the shown ones");
+    check(!model.dirty, "and the pending edit is discarded, so a later focus loss cannot overwrite it");
+
+    model.noteEdit(30, 35);
+    model.commitSucceeded();
+    check(!model.dirty, "a committed edit clears the pending flag");
+}
+
+void testUnchangedSettingsRestoreNotifiesAndDiscardsPendingEdit()
+{
+    juce::ValueTree target = makeDefaultStateTree();
+    InstrumentPresetState::applyPreset(target, "acoustic_piano");
+    InstrumentPresetState::applyRange(target, {true, 50, 70});
+    const juce::ValueTree restored = target.createCopy();
+
+    struct FieldRestoreListener final : juce::ValueTree::Listener {
+        InstrumentPresetState::RangeFieldModel fields;
+        int notifications = 0;
+
+        void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property) override
+        {
+            if (property == NnId::InstrumentPresetSettingsId) {
+                ++notifications;
+                fields.syncFromCommitted(InstrumentPresetState::getRangeSettings(tree));
+            }
+        }
+    } listener;
+
+    listener.fields.syncFromCommitted(InstrumentPresetState::getRangeSettings(target));
+    target.addListener(&listener);
+    for (int restore = 0; restore < 2; ++restore) {
+        listener.fields.noteEdit(55, 70);
+        InstrumentPresetState::applyRestoredState(target, restored);
+        check(listener.notifications == restore + 1, "each unchanged-settings restore notifies exactly once");
+        check(!listener.fields.dirty && listener.fields.minimum == 50 && listener.fields.maximum == 70,
+              "the restore notification discards pending bounds even when committed settings are unchanged");
+        check(target.isEquivalentTo(restored), "the restore notification does not mutate unchanged saved state");
+    }
+    target.removeListener(&listener);
+}
+
+void testFilteredUpdateReleasesRemovedSoundingNote()
+{
+    // Two sustained notes sounding; a range update drops one. The scheduler must release the
+    // dropped note and leave the surviving one playing, exactly as a streaming swap does.
+    NoteScheduler scheduler;
+    setUp(scheduler, {makeNote(0.1, 30.0, 40, PIANO), makeNote(0.1, 30.0, 70, BASS)});
+    SoundingNotes sounding;
+    SoundingVoices voices;
+
+    runFor(scheduler, sounding, 0.3, true, &voices);
+    check(voices.total() == 2, "both notes sounding before the range is enabled");
+
+    const std::vector<NoteEvent> notes = {makeNote(0.1, 30.0, 40, PIANO), makeNote(0.1, 30.0, 70, BASS)};
+    const InstrumentPresetSettings::NoteRangeSettings range {true, 60, 80};
+    NoteRangeFilter::NoteRangeResult filtered = NoteRangeFilter::apply(notes, range);
+    check(filtered.notes.size() == 1, "the range keeps only the higher note");
+
+    scheduler.setNotes(filtered.notes);
+
+    runFor(scheduler, sounding, 0.1, true, &voices);
+    check(voices.countFor(PIANO) == 0, "the excluded note was released");
+    check(voices.countFor(BASS) == 1, "the surviving note kept playing without restarting");
+}
+
+// What a DAW actually receives. The exporter reads the processed note vector, not the raw model
+// output, so a range edit has to reach the file; and the leading silence and the fixed phase-1
+// velocity have to survive the seconds-to-ticks conversion.
+
+void testExportedMidiUsesFilteredNotesAndKeepsTiming()
+{
+    std::vector<NoteEvent> notes;
+    notes.push_back(makeNote(1.5, 2.5, 60, PIANO));
+    notes.push_back(makeNote(4.0, 5.0, 72, PIANO));
+
+    const double leading_silence = 0.5;
+    const double export_bpm = 120.0;
+
+    const juce::File out = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                               .getNonexistentChildFile("nn_midi_export_test", ".mid", false);
+
+    MidiFileWriter writer;
+
+    // The processed result: the range keeps the low note and drops the high one.
+    const NoteRangeFilter::NoteRangeResult filtered =
+        NoteRangeFilter::apply(notes, {true, 0, 64});
+    check(filtered.notes.size() == 1, "the range keeps only the in-range note");
+
+    check(writer.writeMidiFile(filtered.notes, out, export_bpm, leading_silence, MidiOverflowMode::ReuseChannels),
+          "the filtered result exports");
+
+    juce::MidiFile midi;
+    {
+        juce::FileInputStream in(out);
+        check(in.openedOk(), "the exported file opens");
+        check(midi.readFrom(in), "the exported file parses");
+    }
+
+    const double ticks_per_second = export_bpm / 60.0 * static_cast<double>(midi.getTimeFormat());
+    const double tick_tolerance = 2.0;
+
+    int note_ons = 0;
+    int note_offs = 0;
+
+    for (int track_index = 0; track_index < midi.getNumTracks(); ++track_index) {
+        const juce::MidiMessageSequence* track = midi.getTrack(track_index);
+
+        for (int i = 0; i < track->getNumEvents(); ++i) {
+            const juce::MidiMessage message = track->getEventPointer(i)->message;
+
+            if (message.isNoteOn()) {
+                ++note_ons;
+                check(message.getNoteNumber() == 60, "only the in-range pitch is exported");
+                check(std::abs(message.getFloatVelocity() - notes[0].amplitude) < 1.0f / 127.0f,
+                      "the exported velocity is the note's fixed one");
+
+                const double expected = (notes[0].startTime + leading_silence) * ticks_per_second;
+                check(std::abs(message.getTimeStamp() - expected) <= tick_tolerance,
+                      "the onset keeps elapsed timing and the leading silence");
+            } else if (message.isNoteOff()) {
+                ++note_offs;
+                const double expected = (notes[0].endTime + leading_silence) * ticks_per_second;
+                check(std::abs(message.getTimeStamp() - expected) <= tick_tolerance,
+                      "the release keeps elapsed timing and the leading silence");
+            }
+        }
+    }
+
+    check(note_ons == 1 && note_offs == 1, "exactly the filtered note, once, is exported");
+
+    // Disabling the range must bring the dropped note back into the export, not just the view.
+    const NoteRangeFilter::NoteRangeResult all_notes =
+        NoteRangeFilter::apply(notes, {false, 0, 127});
+    check(writer.writeMidiFile(all_notes.notes, out, export_bpm, leading_silence, MidiOverflowMode::ReuseChannels),
+          "the recovered result exports");
+
+    juce::MidiFile midi_all;
+    {
+        juce::FileInputStream in(out);
+        check(midi_all.readFrom(in), "the recovered export parses");
+    }
+
+    int recovered_ons = 0;
+    for (int track_index = 0; track_index < midi_all.getNumTracks(); ++track_index) {
+        const juce::MidiMessageSequence* track = midi_all.getTrack(track_index);
+        for (int i = 0; i < track->getNumEvents(); ++i) {
+            if (track->getEventPointer(i)->message.isNoteOn()) {
+                ++recovered_ons;
+            }
+        }
+    }
+    check(recovered_ons == 2, "disabling the range puts the excluded note back in the export");
+
+    out.deleteFile();
+}
+
+// What a full-mix import into REAPER has to receive: one named track per instrument, in ascending
+// program order with drums last (matching the sidebar), every track keeping the file's absolute
+// origin so leading silence and elapsed starts line up across parts, and drums routed to the GM
+// drum channel with the standard kit so a DAW does not play them melodically.
+
+void testExportedMidiKeepsInstrumentTracksAndSharedOrigin()
+{
+    std::vector<NoteEvent> notes;
+    notes.push_back(makeNote(2.0, 3.0, 60, PIANO));
+    notes.push_back(makeNote(9.5, 10.0, 48, BASS));
+    notes.push_back(makeNote(3.25, 3.5, 38, DRUMS));
+
+    const double leading_silence = 0.25;
+    const double export_bpm = 120.0;
+
+    const juce::File out = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                               .getNonexistentChildFile("nn_midi_multitrack_test", ".mid", false);
+
+    MidiFileWriter writer;
+    check(writer.writeMidiFile(notes, out, export_bpm, leading_silence, MidiOverflowMode::ReuseChannels),
+          "the multi-instrument result exports");
+
+    juce::MidiFile midi;
+    {
+        juce::FileInputStream in(out);
+        check(midi.readFrom(in), "the exported multi-track file parses");
+    }
+
+    check(midi.getNumTracks() == 4, "a conductor track plus one track per instrument");
+
+    const double ticks_per_second = export_bpm / 60.0 * static_cast<double>(midi.getTimeFormat());
+    const double tolerance = 2.0;
+
+    const auto expected_ticks = [&](double inSeconds) { return (inSeconds + leading_silence) * ticks_per_second; };
+
+    const juce::MidiMessageSequence* conductor = midi.getTrack(0);
+    int conductor_notes = 0;
+    bool conductor_has_tempo = false;
+
+    for (int i = 0; i < conductor->getNumEvents(); ++i) {
+        const juce::MidiMessage message = conductor->getEventPointer(i)->message;
+        conductor_notes += message.isNoteOn() || message.isNoteOff() ? 1 : 0;
+        conductor_has_tempo = conductor_has_tempo || message.isTempoMetaEvent();
+    }
+
+    check(conductor_notes == 0 && conductor_has_tempo, "the conductor track carries tempo but no notes");
+
+    // Track order after the conductor is ascending program: piano 0, bass 33, drums 128.
+    struct ExpectedTrack {
+        int index;
+        juce::String name;
+        int channel;
+        int program_change;
+        int pitch;
+        double on_ticks;
+        double off_ticks;
+    };
+
+    const std::array<ExpectedTrack, 3> expected = {
+        ExpectedTrack {1, "Piano", 1, PIANO, 60, expected_ticks(2.0), expected_ticks(3.0)},
+        ExpectedTrack {2, "Bass", 2, BASS, 48, expected_ticks(9.5), expected_ticks(10.0)},
+        // Channel 10, where the note number selects the drum rather than the pitch; program 0 is
+        // the standard kit, not the instrument's own program number.
+        ExpectedTrack {3, "Drums", 10, 0, 38, expected_ticks(3.25), expected_ticks(3.5)},
+    };
+
+    for (const ExpectedTrack& want: expected) {
+        const juce::MidiMessageSequence* track = midi.getTrack(want.index);
+        juce::String name;
+        int program = -1;
+        int program_channel = 0;
+        int ons = 0;
+        int offs = 0;
+
+        for (int i = 0; i < track->getNumEvents(); ++i) {
+            const juce::MidiMessage message = track->getEventPointer(i)->message;
+
+            if (message.isTrackNameEvent()) {
+                name = message.getTextFromTextMetaEvent();
+            } else if (message.isProgramChange()) {
+                program = message.getProgramChangeNumber();
+                program_channel = message.getChannel();
+            } else if (message.isNoteOn()) {
+                ++ons;
+                check(message.getNoteNumber() == want.pitch, "the track carries its instrument's pitch");
+                check(message.getChannel() == want.channel, "the note uses the instrument's channel");
+                check(std::abs(message.getTimeStamp() - want.on_ticks) <= tolerance,
+                      "the onset is absolute: leading silence and elapsed time are kept");
+            } else if (message.isNoteOff()) {
+                ++offs;
+                check(std::abs(message.getTimeStamp() - want.off_ticks) <= tolerance,
+                      "the release is absolute, not trimmed to the part's first note");
+            }
+        }
+
+        check(name == want.name, "the track is named for its instrument");
+        check(program == want.program_change && program_channel == want.channel,
+              "the program change selects the instrument on its channel");
+        check(ons == 1 && offs == 1, "exactly one note pair per instrument track");
+    }
+
+    out.deleteFile();
+}
+
+// The live status line's real production connection: TranscriptionManager publishes the
+// post-processed result through TranscriptionResult on every decoded chunk, on restore, on
+// completion and on a finished-result range edit, and InstrumentPresetPanel listens to that same
+// object to refresh its exclusion count. The count changes while the processor stays in Processing,
+// when no value-tree property and no mixer entry changes, so the result's change notification is
+// the only path that can carry it -- a locally recomputed filter result proves nothing about it.
+//
+// What runs here is the real publisher: the real TranscriptionResult, the same updateFromRawNotes
+// call _updatePostProcessing makes, the same asynchronous ChangeBroadcaster delivery the panel's
+// listener runs on, and the same accessors the panel reads. What cannot run here (and is not
+// claimed) is the manager's call sites and the panel's own listener, which need the full processor
+// and GUI stack this console target does not build; those are covered by the manual checklist in
+// the acceptance record.
+
+class RecordingResultListener final : public juce::ChangeListener
+{
+public:
+    struct Snapshot {
+        std::size_t excludedCount = 0;
+        std::size_t visibleNotes = 0;
+        bool allExcluded = false;
+    };
+
+    explicit RecordingResultListener(TranscriptionResult& inResult)
+        : mResult(inResult)
+    {
+    }
+
+    void changeListenerCallback(juce::ChangeBroadcaster* inSource) override
+    {
+        check(inSource == &mResult, "the delivery comes from the published result");
+        ++mDeliveries;
+        mLast = {mResult.getExcludedCount(), mResult.getNotes().size(), mResult.isAllExcluded()};
+    }
+
+    int deliveries() const { return mDeliveries; }
+
+    const Snapshot& last() const { return mLast; }
+
+private:
+    TranscriptionResult& mResult;
+    int mDeliveries = 0;
+    Snapshot mLast;
+};
+
+/** Delivers queued asynchronous callbacks. The app's main loop does this; a console test has none. */
+void pumpMessageQueue()
+{
+    juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+}
+
+void testTranscriptionResultNotification()
+{
+    TranscriptionResult result;
+    RecordingResultListener listener(result);
+    result.addChangeListener(&listener);
+
+    check(listener.deliveries() == 0, "nothing is delivered before anything is published");
+
+    // Processing, chunk one: one out-of-range melodic note; the drum and the in-range note stay.
+    const std::vector<NoteEvent> chunk = {
+        makeNote(0.1, 0.2, 40, PIANO), makeNote(0.3, 0.4, 70, PIANO), makeNote(0.5, 0.51, 38, DRUMS)};
+    result.updateFromRawNotes(chunk, {true, 60, 127});
+
+    check(result.getExcludedCount() == 1, "the published result counts the excluded melodic note");
+    check(result.getNotes().size() == 2, "the in-range note and the drum stay published");
+    check(!result.isAllExcluded(), "a result with notes left is not all-excluded");
+    check(listener.deliveries() == 0, "the notification is asynchronous, not delivered inside the update");
+
+    pumpMessageQueue();
+    check(listener.deliveries() == 1, "the queued notification reaches the listener on the message thread");
+    check(listener.last().excludedCount == 1 && listener.last().visibleNotes == 2 && !listener.last().allExcluded,
+          "the listener reads back the published status");
+
+    // The case neither the value tree nor the mixer can report: every melodic note is excluded and
+    // the visible note list stays empty, but the notification still fires.
+    result.updateFromRawNotes({makeNote(0.1, 0.2, 40, PIANO), makeNote(0.3, 0.4, 50, BASS)}, {true, 60, 127});
+    pumpMessageQueue();
+    check(listener.deliveries() == 2, "an all-excluded update notifies too");
+    check(listener.last().allExcluded && listener.last().visibleNotes == 0,
+          "the listener sees all-excluded even with an empty visible list");
+
+    result.updateFromRawNotes({makeNote(0.1, 0.2, 40, PIANO), makeNote(0.3, 0.4, 50, BASS),
+                               makeNote(0.5, 0.6, 45, PIANO)}, {true, 60, 127});
+    check(listener.deliveries() == 2, "a consecutive all-excluded chunk still notifies asynchronously");
+    pumpMessageQueue();
+    check(listener.deliveries() == 3, "another all-excluded chunk notifies with no visible-list change");
+    check(listener.last().excludedCount == 3 && listener.last().visibleNotes == 0 && listener.last().allExcluded,
+          "the listener receives the new exclusion count while the visible result stays empty");
+
+    // A disabled range resets the count and brings the excluded notes back without inference.
+    result.updateFromRawNotes({makeNote(0.1, 0.2, 40, PIANO), makeNote(0.3, 0.4, 50, BASS)}, {false, 0, 127});
+    pumpMessageQueue();
+    check(result.getExcludedCount() == 0 && result.getNotes().size() == 2 && !result.isAllExcluded(),
+          "a disabled range resets the status and republishes every note");
+
+    // Two raw tokens that merge into one out-of-range note count as one exclusion: the merge is
+    // part of the published derivation, not something the test reproduces.
+    result.updateFromRawNotes({makeNote(0.1, 0.4, 40, PIANO), makeNote(0.2, 0.3, 40, PIANO)}, {true, 60, 127});
+    pumpMessageQueue();
+    check(result.getExcludedCount() == 1, "exclusions are counted after the merge, not per raw token");
+
+    // Clear, the state a dropped transcription leaves: the status resets and notifies.
+    result.clear();
+    pumpMessageQueue();
+    check(listener.deliveries() == 6, "clear notifies");
+    check(result.getNotes().empty() && result.getExcludedCount() == 0 && !listener.last().allExcluded,
+          "clear resets the published status");
+
+    // Republishing after a clear -- a restore, or transcribing again -- derives the same status
+    // from the same raw notes, because every update re-derives from raw.
+    result.updateFromRawNotes(chunk, {true, 60, 127});
+    pumpMessageQueue();
+    check(listener.last().excludedCount == 1 && listener.last().visibleNotes == 2,
+          "republishing derives the same status from the raw notes");
+
+    result.removeChangeListener(&listener);
+}
+
 } // namespace
 
-int main()
+/**
+ * Child-process mode used by testProfileStoreLockContentionAcrossProcesses: takes the store's
+ * inter-process lock and holds it while it sleeps, writing a marker file once the lock is held.
+ * Invoked as `UnitTests --hold-profile-lock <storeFile> <holdMs> <markerFile>`. The mutator returns
+ * false so the lock is held only and nothing is written.
+ */
+static int runProfileLockHolder(const juce::StringArray& inArgs)
 {
+    if (inArgs.size() < 3) {
+        return 2;
+    }
+
+    const juce::ScopedJuceInitialiser_GUI juce_gui;
+
+    const juce::File store(inArgs[0]);
+    const int holdMs = inArgs[1].getIntValue();
+    const juce::File marker(inArgs[2]);
+
+    const InstrumentProfileStore::MutationResult result =
+        InstrumentProfileStore::mutate(store, [&marker, holdMs](InstrumentProfile::Store&) {
+            marker.replaceWithText("held");
+            juce::Thread::sleep(holdMs);
+            return false;
+        });
+
+    return result.ok ? 0 : 3;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc >= 2 && juce::String(argv[1]) == "--hold-profile-lock") {
+        juce::StringArray args;
+        for (int index = 2; index < argc; ++index) {
+            args.add(argv[index]);
+        }
+        return runProfileLockHolder(args);
+    }
+
+    // The result notification is asynchronous through JUCE's message queue, so this console test
+    // needs a message manager -- and pumpMessageQueue needs the dispatch loop it creates.
+    const juce::ScopedJuceInitialiser_GUI juce_gui;
+
     testNotesStartAndStop();
     testShortNoteDoesNotSpanTwoBlocks();
     testSwapKeepsHeldNoteAndStopsRemovedOne();
@@ -851,6 +2433,45 @@ int main()
     testBarsTileTheAudioWithoutGaps();
     testBarStartsDoNotDependOnScroll();
     testVisibleBarsCoverTheClipAndStopAtTheAudio();
+
+    testPresetCatalogMapsToSupportedGroups();
+    testPresetSettingsRoundTrip();
+    testPresetSettingsRejectBadInput();
+    testPresetSettingsRejectOversizedIntegers();
+    testPresetIdentityReconciliation();
+    testRestoreDerivesPresetSettingsFromGroups();
+    testRestoreAppliesGroupsAndSettingsTogether();
+    testRestorePublishesPresetSettingsOnce();
+
+    testProfileCatalogNamesAndIds();
+    testProfileStoreParseRetainsValidEntries();
+    testProfileStoreFileOperations();
+    testProfileStoreFilesystemErrorIsReported();
+    testProfileStoreLockContentionAcrossProcesses();
+    testApplyProfilePreservesRangeAndRecordsIdentity();
+    testReconcileProfileIdentity();
+    testSaveRenameDeleteProfilesThroughState();
+    testProfileIdentitySessionRoundTrip();
+
+    testRangeFilterDisabledIsAPassThrough();
+    testRangeFilterIsInclusiveAndPreservesFieldsAndOrder();
+    testRangeFilterNeverExcludesDrums();
+    testRangeFilterHandlesAllExcludedAndIsDeterministic();
+    testRangeSettingsReadFromState();
+    testApplyPresetWritesGroupAndResetsRange();
+    testApplyPresetAutomaticClearsGroups();
+    testApplyPresetCustomKeepsGroupsAndRange();
+    testApplyRangeKeepsPresetIdentity();
+    testGetSettingsReconcilesMismatchToCustom();
+    testApplyPresetIgnoresUnknownId();
+    testTryApplyPresetRefusesWhenSelectionLocked();
+    testTryApplyRangeRefusesWhenLockedDrumsOnlyOrInvalid();
+    testRangeFieldModelRestoreDiscardsPendingEdit();
+    testUnchangedSettingsRestoreNotifiesAndDiscardsPendingEdit();
+    testFilteredUpdateReleasesRemovedSoundingNote();
+    testExportedMidiUsesFilteredNotesAndKeepsTiming();
+    testExportedMidiKeepsInstrumentTracksAndSharedOrigin();
+    testTranscriptionResultNotification();
 
     if (gFailures > 0) {
         std::printf("%d check(s) failed\n", gFailures);

@@ -27,6 +27,11 @@ juce::File getGlobalSettingsFile()
     return getNeuralNoteDirectory().getChildFile("global.settings");
 }
 
+juce::File getInstrumentProfilesFile()
+{
+    return getNeuralNoteDirectory().getChildFile("instrument_profiles.json");
+}
+
 juce::File getRecordingsDirectory()
 {
     return getNeuralNoteDirectory().getChildFile("recordings");

@@ -71,10 +71,13 @@ void Sidebar::StripList::resized()
 
 Sidebar::Sidebar(NeuralNoteAudioProcessor& inProcessor)
     : mProcessor(inProcessor)
+    , mPresetPanel(inProcessor)
 {
     mViewport.setViewedComponent(&mStripList, false);
     mViewport.setScrollBarsShown(true, false);
     addAndMakeVisible(mViewport);
+
+    addAndMakeVisible(mPresetPanel);
 
     mAddButton.setIcon(nn::icons::plusStroked, NnFlatButton::IconStyle::stroked, 13.0f);
     mAddButton.setCornerRadius(4.0f);
@@ -118,6 +121,8 @@ void Sidebar::updateEnablements()
     for (const auto& strip: mStripList.strips) {
         strip->setTranscriptionFinished(mProcessor.getState() == PopulatedAudioAndMidiRegions);
     }
+
+    mPresetPanel.updateEnablements();
 }
 
 void Sidebar::resized()
@@ -129,6 +134,8 @@ void Sidebar::resized()
                          mHeaderBounds.getCentreY() - ADD_BUTTON_SIZE / 2,
                          ADD_BUTTON_SIZE,
                          ADD_BUTTON_SIZE);
+
+    mPresetPanel.setBounds(bounds.removeFromTop(InstrumentPresetPanel::getPanelHeight()));
 
     mMasterBounds = bounds.removeFromBottom(MASTER_HEIGHT);
     mMasterMeter.setBounds(masterMeterBounds(mMasterBounds));
