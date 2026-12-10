@@ -6,6 +6,7 @@
 
 #include "InstrumentInfo.h"
 #include "InstrumentSelection.h"
+#include "InstrumentPresetState.h"
 #include "NnFonts.h"
 #include "NnLook.h"
 #include "PluginProcessor.h"
@@ -237,11 +238,15 @@ void InstrumentMenu::RowList::mouseDown(const juce::MouseEvent& inEvent)
     juce::ValueTree& state = mProcessor.getValueTree();
     const std::optional<msl::InstrumentGroup> group = mEntries[static_cast<std::size_t>(row)].group;
 
+    auto groups = InstrumentSelection::get(state);
     if (group.has_value()) {
-        InstrumentSelection::toggle(state, *group);
+        const auto it = std::find(groups.begin(), groups.end(), *group);
+        if (it == groups.end()) groups.push_back(*group);
+        else groups.erase(it);
     } else {
-        InstrumentSelection::clear(state);
+        groups.clear();
     }
+    InstrumentPresetState::trySetGroups(state, groups, mProcessor.getInstrumentEditPermissions());
 
     // The menu stays open, so the row that was just ticked has to redraw itself here.
     repaint();

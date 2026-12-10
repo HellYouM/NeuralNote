@@ -152,6 +152,9 @@ InstrumentPresetState::AvailableProfiles InstrumentPresetState::availableProfile
     // contributes none either. Both are reported as not readable, so a session's remembered
     // identity is left alone rather than mistaken for a deleted profile.
     available.storeReadable = loaded.readable && loaded.lockAcquired;
+    if (!available.storeReadable)
+        available.storeError = loaded.error.isNotEmpty() ? loaded.error
+            : "Instrument profiles file is unreadable or unsupported. Factory profiles remain available; an explicit save backs up corrupt storage before replacing it.";
 
     if (available.storeReadable) {
         available.profiles.insert(available.profiles.end(), loaded.store.profiles.begin(), loaded.store.profiles.end());
@@ -376,4 +379,22 @@ void InstrumentPresetState::RangeFieldModel::noteEdit(int inMinimum, int inMaxim
 void InstrumentPresetState::RangeFieldModel::commitSucceeded()
 {
     dirty = false;
+}
+
+bool InstrumentPresetState::trySetGroups(juce::ValueTree& state, std::span<const msl::InstrumentGroup> groups,
+                                         const EditPermissions& permissions)
+{
+    if (!permissions.selectionEditable
+        || !std::all_of(groups.begin(), groups.end(), InstrumentProfile::isSupportedGroup))
+        return false;
+    const auto normalized = InstrumentProfile::normalizeGroups(groups);
+    if (normalized == InstrumentSelection::get(state)) return true;
+    auto settings = getSettings(state);
+    InstrumentSelection::set(state, normalized);
+    settings.presetId = normalized.empty() ? std::string(InstrumentPreset::AUTOMATIC_ID)
+                                          : std::string(InstrumentPreset::CUSTOM_ID);
+    settings.profileId.clear();
+    settings.profileLabel.clear();
+    state.setProperty(NnId::InstrumentPresetSettingsId, juce::String(InstrumentPresetSettings::serialize(settings)), nullptr);
+    return true;
 }

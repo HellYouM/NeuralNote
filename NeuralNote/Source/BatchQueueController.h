@@ -113,6 +113,7 @@ public:
     void reconcile();
 
 private:
+    friend struct McpSettingsTestAccess;
     enum class Stage { Loading, Transcribing, Proposing, Exporting };
 
     struct ActiveAttempt

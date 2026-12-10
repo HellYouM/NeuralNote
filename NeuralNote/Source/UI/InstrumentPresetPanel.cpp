@@ -523,7 +523,7 @@ void InstrumentPresetPanel::_saveSelectionAsProfile()
     _promptForName("Save instrument profile", "Profile", [self](const juce::String& inName) {
         auto* panel = self.getComponent();
 
-        if (panel == nullptr || inName.isEmpty()) {
+        if (panel == nullptr || inName.isEmpty() || !panel->_permissions().selectionEditable) {
             return;
         }
 
@@ -721,17 +721,7 @@ bool InstrumentPresetPanel::_applyRange(const InstrumentPresetSettings::NoteRang
 
 InstrumentPresetState::EditPermissions InstrumentPresetPanel::_permissions() const
 {
-    const State state = mProcessor.getState();
-
-    InstrumentPresetState::EditPermissions permissions;
-
-    // Recording is grouped with the pre-transcription states: the manual picker is still live there,
-    // and the selection only takes effect on the next run either way.
-    permissions.selectionEditable =
-        state == EmptyAudioAndMidiRegions || state == Recording || state == AudioLoaded;
-    permissions.rangeEditable = permissions.selectionEditable || state == PopulatedAudioAndMidiRegions;
-
-    return permissions;
+    return mProcessor.getInstrumentEditPermissions();
 }
 
 juce::String InstrumentPresetPanel::_presetLabel() const

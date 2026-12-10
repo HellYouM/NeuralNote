@@ -212,6 +212,7 @@ public:
     void restoreFromStateTree(const ValueTree& inFullState);
 
 private:
+    friend struct McpSettingsTestAccess;
     /** Queues the job with mJob* set. Message thread. */
     void _launchJob();
     void _startTranscription(std::optional<ModelSize> inModel, std::optional<ComputeDeviceChoice> inDevice);

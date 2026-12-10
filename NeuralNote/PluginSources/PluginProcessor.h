@@ -16,10 +16,16 @@
 #include "TranscriptionManager.h"
 #include "NnId.h"
 #include "NnLook.h"
+#include "InstrumentPresetState.h"
 
 class BatchQueueController;
 class NeuralNoteMainView;
 class NeuralNoteEditor;
+
+#ifdef JUCE_STANDALONE_APPLICATION
+#include "McpIpcEndpoint.h"
+#include "McpBridgeDispatcher.h"
+#endif
 
 /**
  * AudioLoaded is audio in, nothing transcribed: the transport works, the piano roll is empty, and
@@ -51,6 +57,9 @@ public:
     void setStateInformation(const void* data, int sizeInBytes) override;
 
     State getState() const { return mState.load(); }
+
+    /** Shared UI/MCP permissions, sampled on the message thread immediately before edits. */
+    InstrumentPresetState::EditPermissions getInstrumentEditPermissions();
 
     /**
      * @return Whether there is audio to play, and a piano roll and a time axis to draw against it.
@@ -160,4 +169,15 @@ private:
     std::unique_ptr<TranscriptionManager> mTranscriptionManager;
     std::unique_ptr<InstrumentMixer> mInstrumentMixer;
     std::unique_ptr<BatchQueueController> mBatchQueue;
+
+#ifdef JUCE_STANDALONE_APPLICATION
+    /** Enable the MCP IPC endpoint (Unix socket + dispatcher). Standalone only. */
+public:
+    bool enableMcpBridge();
+    McpIpcEndpoint* getMcpEndpoint() const { return mMcpEndpoint.get(); }
+
+private:
+    std::unique_ptr<McpIpcEndpoint>     mMcpEndpoint;
+    std::unique_ptr<McpBridgeDispatcher> mMcpDispatcher;
+#endif
 };

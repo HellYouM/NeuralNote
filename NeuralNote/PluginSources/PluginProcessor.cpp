@@ -19,6 +19,22 @@ NeuralNoteAudioProcessor::NeuralNoteAudioProcessor()
     mInstrumentMixer = std::make_unique<InstrumentMixer>(this);
 
     NnLogger::write(NnLogger::Level::Info, "NeuralNoteAudioProcessor: instance created");
+
+#ifdef JUCE_STANDALONE_APPLICATION
+    // Enable the MCP bridge when the standalone is launched with --mcp.
+    if (juce::JUCEApplication::isStandaloneApp())
+    {
+        const juce::StringArray args = juce::JUCEApplicationBase::getCommandLineParameterArray();
+        if (args.contains("--mcp"))
+        {
+            // Must run on the message thread; the constructor is called there in a standalone build.
+            const bool ok = enableMcpBridge();
+            NnLogger::write(NnLogger::Level::Info,
+                            ok ? "MCP bridge enabled on " + juce::String(mMcpEndpoint->socketPath())
+                               : "MCP bridge failed to start (socket occupied?)");
+        }
+    }
+#endif
 }
 
 NeuralNoteAudioProcessor::~NeuralNoteAudioProcessor()
@@ -260,4 +276,38 @@ BatchQueueController& NeuralNoteAudioProcessor::getBatchQueueController()
 {
     if (!mBatchQueue) mBatchQueue = std::make_unique<BatchQueueController>(*this);
     return *mBatchQueue;
+}
+
+#ifdef JUCE_STANDALONE_APPLICATION
+bool NeuralNoteAudioProcessor::enableMcpBridge()
+{
+    jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+
+    if (mMcpEndpoint && mMcpEndpoint->isEnabled())
+        return true; // already running
+
+    mMcpDispatcher = std::make_unique<McpBridgeDispatcher>(*this);
+    mMcpEndpoint   = std::make_unique<McpIpcEndpoint>(*this);
+
+    // Wire the dispatcher as the endpoint's request handler. The generation is
+    // threaded through so a reply from a connection that has since been replaced
+    // is dropped by sendResponse() rather than delivered to a new client.
+    mMcpEndpoint->setRequestHandler(
+        [this](const std::string& request, std::uint64_t generation) {
+            std::string response = mMcpDispatcher->dispatch(request);
+            mMcpEndpoint->sendResponse(response, generation);
+        });
+
+    return mMcpEndpoint->enable();
+}
+#endif
+
+InstrumentPresetState::EditPermissions NeuralNoteAudioProcessor::getInstrumentEditPermissions()
+{
+    // A batch owns the interactive processor even between its load, decode and export stages.
+    if ((mBatchQueue && !mBatchQueue->currentJobId().empty()) || mTranscriptionManager->isJobActive())
+        return {};
+    const State state = getState();
+    const bool selection = state == EmptyAudioAndMidiRegions || state == Recording || state == AudioLoaded;
+    return {selection, selection || state == PopulatedAudioAndMidiRegions};
 }

@@ -77,15 +77,23 @@ struct EditPermissions
 bool isDrumsOnly(const juce::ValueTree& inState);
 
 /**
- * Applies a preset only when `inPermissions.selectionEditable` is set and the id is known.
- * @return Whether the settings changed; a refused call leaves the state untouched.
+ * Replaces the manual picker selection, retaining the range and clearing a stale profile identity.
+ * Empty groups mean Automatic. Refuses unknown groups and locked selections.
+ * @return Whether the request was accepted, including an unchanged selection.
+ */
+bool trySetGroups(juce::ValueTree& inOutState, std::span<const msl::InstrumentGroup> inGroups,
+                  const EditPermissions& inPermissions);
+
+/**
+ * Applies a preset only when selectionEditable is set and the id is known.
+ * @return Whether the request was accepted, including an unchanged value.
  */
 bool tryApplyPreset(juce::ValueTree& inOutState, std::string_view inPresetId, const EditPermissions& inPermissions);
 
 /**
  * Applies a range only when `inPermissions.rangeEditable` is set, the bounds are valid (within
  * 0..127 and ordered) and the selection is not drums-only.
- * @return Whether the settings changed; a refused call leaves the state untouched.
+ * @return Whether the request was accepted (including an unchanged value); a refused call leaves the state untouched.
  */
 bool tryApplyRange(juce::ValueTree& inOutState,
                    const InstrumentPresetSettings::NoteRangeSettings& inRange,
@@ -104,6 +112,7 @@ struct AvailableProfiles
     std::vector<InstrumentProfile::Profile> profiles;
     bool storeExisted = false;
     bool storeReadable = true;
+    juce::String storeError;
 };
 
 AvailableProfiles availableProfiles(const juce::File& inStoreFile);
@@ -115,7 +124,7 @@ AvailableProfiles availableProfiles(const juce::File& inStoreFile);
  *
  * The range is deliberately left as it was: a profile carries instruments only, so recalling one
  * never activates, resets or crops the melodic output filter (unlike a legacy single-instrument
- * preset). @return whether anything was written; a refused call leaves the state untouched.
+ * preset). @return whether the request was accepted; a refused call leaves the state untouched.
  */
 bool tryApplyProfile(juce::ValueTree& inOutState,
                      std::string_view inProfileId,
