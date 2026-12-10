@@ -60,6 +60,31 @@ void setCrashReportsEnabled(bool inEnabled);
 NnLogger::Level getLogLevel();
 void setLogLevel(NnLogger::Level inLevel);
 
+/**
+ * Local Demucs runtime and saved-stem locations. All paths are configurable: the app never
+ * downloads a model or installs Python, and a missing runtime is a reported preflight error.
+ */
+struct DemucsSettings
+{
+    std::string pythonExecutable;
+    std::string adapterScript;
+    std::string huggingFaceCache;
+    std::string storageDirectory;
+    std::string model = "htdemucs_6s";
+    std::string device = "cpu";
+    std::string modelRevision;
+
+    /** Fixed separation settings, recorded in every saved set so a later run can be identified. */
+    int shifts = 1;
+    double overlap = 0.25;
+    double segmentSeconds = 0.0;
+    bool int24 = true;
+    bool twoGuitars = false;
+};
+
+DemucsSettings getDemucsSettings();
+void setDemucsSettings(const DemucsSettings& inSettings);
+
 } // namespace NnGlobalSettings
 
 #endif // NnGlobalSettings_h

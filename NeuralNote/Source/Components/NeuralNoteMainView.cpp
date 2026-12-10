@@ -106,6 +106,7 @@ void NeuralNoteMainView::resized()
                             nn::metrics::menuRowHeight);
 
     if (mBatchPanel) mBatchPanel->setBounds(getLocalBounds());
+    if (mStemSetPanel) mStemSetPanel->setBounds(getLocalBounds());
     mInstrumentMenu.setBounds(getLocalBounds());
     mInstrumentMenu.setPanelAnchor(mSidebar.getPosition() + mSidebar.getMenuAnchor());
 }
@@ -162,6 +163,7 @@ void NeuralNoteMainView::clear()
 bool NeuralNoteMainView::keyPressed(const KeyPress& key)
 {
     if (mBatchPanel && mBatchPanel->isVisible()) return true;
+    if (mStemSetPanel && mStemSetPanel->isVisible()) return true;
     if (key == KeyPress(KeyPress::spaceKey, ModifierKeys::shiftModifier, 0)) {
         mTopBar.getBackButton().triggerClick();
         return true;
@@ -247,6 +249,15 @@ void NeuralNoteMainView::_buildSettingsMenu()
             }
             mBatchPanel->setBounds(getLocalBounds());
             mBatchPanel->setVisible(true); mBatchPanel->toFront(true);
+        });
+        mSettingsMenu->addItem("Saved Demucs stems...", true, false, [this] {
+            if (!mStemSetPanel) {
+                mStemSetPanel = std::make_unique<StemSetPanel>(mProcessor);
+                addChildComponent(*mStemSetPanel);
+                mStemSetPanel->onClose = [this] { mStemSetPanel->setVisible(false); };
+            }
+            mStemSetPanel->setBounds(getLocalBounds());
+            mStemSetPanel->setVisible(true); mStemSetPanel->toFront(true);
         });
         mSettingsMenu->addSeparator();
     }

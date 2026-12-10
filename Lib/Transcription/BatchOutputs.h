@@ -85,6 +85,7 @@ struct Manifest
     std::string sourceContentHash;
     std::string configurationFingerprint;
     std::string configurationJson; // full immutable per-file settings snapshot
+    std::optional<BatchJob::StemProvenance> stemProvenance; // set only for a saved Demucs stem
     std::string codeFingerprint;
     int onsetAlgorithmVersion = 1;
     int dynamicsEstimatorVersion = 1;

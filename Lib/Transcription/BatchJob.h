@@ -1,6 +1,7 @@
 #ifndef NN_BATCHJOB_H
 #define NN_BATCHJOB_H
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -228,6 +229,43 @@ struct Artifacts
 };
 
 // ---------------------------------------------------------------------------------------------
+// Saved-stem provenance.
+
+bool isSafeBaseName(std::string_view inName);
+
+/**
+ * Optional identity for a source that came from a saved Demucs stem set. It is provenance, not a
+ * routing instruction: the run still loads `source.path` as an ordinary WAV. It lets a result be
+ * traced back to the exact set, stem and original recording without merging that stem's notes with
+ * any other job.
+ */
+struct StemProvenance
+{
+    std::string setId;
+    std::string stemId;
+    std::string originalSourceHash;
+    std::string stemContentHash;
+    double sourceOffsetSeconds = 0.0;
+
+    bool valid(std::string* outError) const
+    {
+        if (setId.empty() || setId.size() > 128 || !isSafeBaseName(setId) || stemId.empty()
+            || stemId.size() > 128 || !isSafeBaseName(stemId) || originalSourceHash.size() != 64
+            || stemContentHash.size() != 64 || !std::isfinite(sourceOffsetSeconds) || sourceOffsetSeconds < 0.0) {
+            if (outError != nullptr) {
+                *outError = "the saved-stem provenance is malformed";
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    bool operator==(const StemProvenance&) const = default;
+};
+
+// ---------------------------------------------------------------------------------------------
 // The job record.
 
 struct Job
@@ -240,6 +278,9 @@ struct Job
 
     SourceFingerprint source;
     Configuration configuration;
+
+    /** Empty for an ordinary WAV; set when the source is one saved Demucs stem. */
+    std::optional<StemProvenance> stemProvenance;
 
     State state = State::Queued;
     bool zeroNotes = false;
@@ -290,6 +331,7 @@ bool fingerprintFile(const juce::File& inFile, SourceFingerprint& outFingerprint
 // JSON.
 
 juce::var toVar(const Job& inJob);
+juce::var toVar(const StemProvenance& inProvenance);
 juce::var toVar(const Configuration& inConfiguration);
 juce::var toVar(const SourceFingerprint& inFingerprint);
 juce::var toVar(const Artifacts& inArtifacts);

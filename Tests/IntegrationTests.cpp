@@ -12,15 +12,24 @@
 #include <JuceHeader.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <sys/types.h>
+#include <unistd.h>
 #include <vector>
 
 #include "PluginProcessor.h"
 #include "NnId.h"
+#include "NnGlobalSettings.h"
 #include "SourceAudioManager.h"
 #include "TranscriptionManager.h"
 #include "BatchJob.h"
@@ -37,6 +46,27 @@
 #include "TranscriptionConstants.h"
 #include "NoteEvent.h"
 #include "MidiFileWriter.h"
+#include "StemWorkflowController.h"
+
+// Test-only access: installs a worker gate and observes the resource the active operation owns.
+// The gate is a synchronization barrier, never a sleep, and production never sets it.
+struct StemWorkflowTestAccess
+{
+    static void setWorkerGate(StemWorkflowController& inController, std::function<void(const char*)> inGate)
+    {
+        inController.mWorkerGate = std::move(inGate);
+    }
+
+    static bool holdsStorageLock(const StemWorkflowController& inController)
+    {
+        return inController.mStorageLock != nullptr;
+    }
+
+    static std::uint64_t operationId(const StemWorkflowController& inController)
+    {
+        return inController.mOperation != nullptr ? inController.mOperation->id : 0;
+    }
+};
 
 namespace
 {
@@ -145,7 +175,7 @@ std::vector<float> makeFullMixAudio()
     return samples;
 }
 
-juce::File writeMonoWav(const juce::String& inName, const std::vector<float>& inSamples)
+juce::File writeMonoWav(const juce::String& inName, const std::vector<float>& inSamples, int inChannels = 1)
 {
     const juce::File file =
         juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile(inName);
@@ -156,15 +186,16 @@ juce::File writeMonoWav(const juce::String& inName, const std::vector<float>& in
     auto writer = format.createWriterFor(stream,
                                          juce::AudioFormatWriterOptions()
                                              .withSampleRate(SAMPLE_RATE)
-                                             .withNumChannels(1)
+                                             .withNumChannels(inChannels)
                                              .withBitsPerSample(16));
 
     if (writer == nullptr) {
         return {};
     }
 
-    juce::AudioBuffer<float> buffer(1, static_cast<int>(inSamples.size()));
-    std::copy(inSamples.begin(), inSamples.end(), buffer.getWritePointer(0));
+    juce::AudioBuffer<float> buffer(inChannels, static_cast<int>(inSamples.size()));
+    for (int channel = 0; channel < inChannels; ++channel)
+        std::copy(inSamples.begin(), inSamples.end(), buffer.getWritePointer(channel));
     writer->writeFromAudioSampleBuffer(buffer, 0, buffer.getNumSamples());
     writer.reset(); // flush and close
 
@@ -1912,6 +1943,1353 @@ void testBatchProposalFailureKeepsBaseAndCancelSettlesWorker()
     audio.deleteFile(); dir.deleteRecursively();
 }
 
+
+namespace
+{
+/** A message-thread timer that proves the loop is still running while a child is alive. */
+class CountingTimer final : public juce::Timer
+{
+public:
+    void timerCallback() override { ++mTicks; }
+
+    std::atomic<int> mTicks {0};
+};
+
+template <typename Predicate>
+bool pumpUntil(Predicate inPredicate, int inTimeoutMs)
+{
+    const double deadline = juce::Time::getMillisecondCounterHiRes() + inTimeoutMs;
+
+    for (;;) {
+        if (inPredicate()) {
+            return true;
+        }
+
+        if (juce::Time::getMillisecondCounterHiRes() >= deadline) {
+            return inPredicate();
+        }
+
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+    }
+}
+
+void pumpFor(int inMilliseconds)
+{
+    const double deadline = juce::Time::getMillisecondCounterHiRes() + inMilliseconds;
+
+    while (juce::Time::getMillisecondCounterHiRes() < deadline) {
+        juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+    }
+}
+
+juce::File uniqueTestDirectory(const juce::String& inTag)
+{
+    const juce::File directory = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                     .getChildFile("nn-" + inTag + "-" + juce::Uuid().toString());
+    directory.createDirectory();
+    return directory;
+}
+
+/** The fake adapter is run by /bin/sh, so these tests need neither Python nor a model. */
+juce::File writeFakeAdapterScript(const juce::File& inDirectory, const juce::String& inName,
+                                  const juce::String& inBody)
+{
+    static const char* prelude = R"SH(
+input=""
+staging=""
+status=""
+model=""
+revision=""
+device=""
+shifts="1"
+overlap="0.25"
+segment="0.0"
+int24=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --input) input="$2"; shift 2 ;;
+        --staging) staging="$2"; shift 2 ;;
+        --status-file) status="$2"; shift 2 ;;
+        --hf-home) shift 2 ;;
+        --model) model="$2"; shift 2 ;;
+        --revision) revision="$2"; shift 2 ;;
+        --device) device="$2"; shift 2 ;;
+        --shifts) shifts="$2"; shift 2 ;;
+        --overlap) overlap="$2"; shift 2 ;;
+        --segment) segment="$2"; shift 2 ;;
+        --int24) int24=true; shift ;;
+        *) shift ;;
+    esac
+done
+status_write() {
+    printf '{"phase":"%s","fraction":%s,"message":"%s"}\n' "$1" "$2" "$3" > "${status}.part"
+    mv "${status}.part" "$status"
+}
+marker_dir=${staging%/*}
+printf '%s\n' "$staging" > "$marker_dir/child-staging.txt"
+printf '%s\n' "$$" > "$marker_dir/child.pid"
+)SH";
+
+    const juce::File file = inDirectory.getChildFile(inName);
+    file.deleteFile();
+    file.replaceWithText(juce::String("#!/bin/sh\nset -eu\n") + prelude + inBody, false, false, "\n");
+    return file;
+}
+
+NnGlobalSettings::DemucsSettings fakeDemucsSettings(const juce::File& inScript,
+                                                    const juce::File& inStorage,
+                                                    const juce::File& inCache)
+{
+    NnGlobalSettings::DemucsSettings settings;
+    settings.pythonExecutable = "/bin/sh";
+    settings.adapterScript = inScript.getFullPathName().toStdString();
+    settings.huggingFaceCache = inCache.getFullPathName().toStdString();
+    settings.storageDirectory = inStorage.getFullPathName().toStdString();
+    settings.model = "htdemucs_6s";
+    settings.device = "cpu";
+    settings.modelRevision = "3c5ee475be622df764938de97e4281a7b07ffa58";
+    settings.shifts = 1;
+    settings.overlap = 0.25;
+    settings.segmentSeconds = 0.0;
+    settings.int24 = true;
+    return settings;
+}
+
+std::int64_t readChildPid(const juce::File& inFile)
+{
+    if (!inFile.existsAsFile()) {
+        return 0;
+    }
+
+    return static_cast<std::int64_t>(inFile.loadFileAsString().trim().getLargeIntValue());
+}
+
+bool childIsAlive(std::int64_t inPid)
+{
+    if (inPid <= 0) {
+        return false;
+    }
+
+    errno = 0;
+    return ::kill(static_cast<pid_t>(inPid), 0) == 0 || errno == EPERM;
+}
+
+bool waitForChildToDisappear(std::int64_t inPid, int inTimeoutMs)
+{
+    const double deadline = juce::Time::getMillisecondCounterHiRes() + inTimeoutMs;
+
+    while (juce::Time::getMillisecondCounterHiRes() < deadline) {
+        if (!childIsAlive(inPid)) {
+            return true;
+        }
+
+        juce::Thread::sleep(5);
+    }
+
+    return !childIsAlive(inPid);
+}
+
+void writeFakeStatus(const juce::File& inStaging, const juce::String& inPhase, double inFraction,
+                     const juce::String& inMessage)
+{
+    const juce::File status = inStaging.getChildFile("status.json");
+    const juce::File part = inStaging.getChildFile("status.test-part");
+    part.deleteFile();
+    part.replaceWithText("{\"phase\":\"" + inPhase + "\",\"fraction\":" + juce::String(inFraction, 4)
+                         + ",\"message\":\"" + inMessage + "\"}");
+    status.deleteFile();
+    part.moveFileTo(status);
+}
+
+/** Starts a fake separation and waits until the controller has launched the child. */
+bool startFakeSeparation(StemWorkflowController& inController, const juce::File& inSource,
+                         const juce::File& inStorage, const NnGlobalSettings::DemucsSettings& inSettings,
+                         juce::File& outStaging, std::int64_t& outPid)
+{
+    std::string error;
+    const bool started = inController.startSeparation(inSource, inSettings, &error);
+    check(started, "fake separation starts: " + error);
+
+    if (!started) {
+        return false;
+    }
+
+    const bool running = pumpUntil([&inController] {
+        return inController.state() == StemWorkflowController::State::Running;
+    }, 5000);
+    check(running, "the fake child reaches Running without inference");
+
+    if (!running) {
+        return false;
+    }
+
+    const bool staged = pumpUntil([&inStorage, &outStaging, &outPid] {
+        const juce::File staging_file = inStorage.getChildFile("child-staging.txt");
+        const juce::File pid_file = inStorage.getChildFile("child.pid");
+
+        if (!staging_file.existsAsFile() || !pid_file.existsAsFile()) {
+            return false;
+        }
+
+        outStaging = juce::File(staging_file.loadFileAsString().trim());
+        outPid = readChildPid(pid_file);
+        return outStaging.isDirectory() && outPid > 0;
+    }, 5000);
+    check(staged, "the fake child announces its staging directory and pid");
+
+    return staged;
+}
+
+/** A deterministic barrier installed in a worker before it posts a named completion callback. */
+class ControlledWorkerGate
+{
+public:
+    explicit ControlledWorkerGate(std::initializer_list<const char*> inBlockedStages)
+    {
+        for (const char* stage: inBlockedStages) {
+            mBlocked.insert(stage);
+        }
+    }
+
+    void operator()(const char* inStage)
+    {
+        const std::string stage(inStage);
+        std::unique_lock<std::mutex> lock(mMutex);
+
+        if (mBlocked.erase(stage) == 0) {
+            return;
+        }
+
+        mReached.insert(stage);
+        mCondition.notify_all();
+        mCondition.wait(lock, [this, &stage] { return mReleased.count(stage) > 0; });
+    }
+
+    bool waitUntilReached(const char* inStage, int inTimeoutMs)
+    {
+        const std::string stage(inStage);
+        std::unique_lock<std::mutex> lock(mMutex);
+        return mCondition.wait_for(lock, std::chrono::milliseconds(inTimeoutMs),
+                                   [this, &stage] { return mReached.count(stage) > 0; });
+    }
+
+    bool isReached(const char* inStage)
+    {
+        const std::lock_guard<std::mutex> lock(mMutex);
+        return mReached.count(inStage) > 0;
+    }
+
+    void release(const char* inStage)
+    {
+        {
+            const std::lock_guard<std::mutex> lock(mMutex);
+            mReleased.insert(inStage);
+        }
+
+        mCondition.notify_all();
+    }
+
+private:
+    std::mutex mMutex;
+    std::condition_variable mCondition;
+    std::set<std::string> mBlocked;
+    std::set<std::string> mReached;
+    std::set<std::string> mReleased;
+};
+
+bool pumpUntilGateReached(ControlledWorkerGate& inGate, const char* inStage, int inTimeoutMs)
+{
+    return pumpUntil([&inGate, inStage] { return inGate.isReached(inStage); }, inTimeoutMs);
+}
+
+/** Writes one intact saved set whose identity exactly matches inSource and inSettings. */
+juce::File writeSavedSetFixture(const juce::File& inStorage, const juce::File& inSource,
+                                const NnGlobalSettings::DemucsSettings& inSettings)
+{
+    const juce::File set_directory = inStorage.getChildFile("fixture-set-" + juce::Uuid().toString());
+    set_directory.createDirectory();
+    const juce::File stem_file = set_directory.getChildFile("drums.wav");
+    inSource.copyFileTo(stem_file);
+
+    std::string error;
+    BatchJob::SourceFingerprint fingerprint;
+    check(BatchJob::fingerprintFile(inSource, fingerprint, &error),
+          "saved-set fixture fingerprints its source: " + error);
+
+    StemSet::Manifest manifest;
+    manifest.setId = "set-" + juce::Uuid().toString().toStdString();
+    manifest.createdAtUnixMs = BatchJob::currentUnixMs();
+    manifest.source.path = inSource.getFullPathName().toStdString();
+    manifest.source.contentHash = fingerprint.contentHash;
+    manifest.source.sizeBytes = fingerprint.sizeBytes;
+    manifest.source.sampleRate = 16000.0;
+    manifest.source.channels = 1;
+    manifest.source.frames = 64000;
+    manifest.source.durationSeconds = 4.0;
+    manifest.settings.model = inSettings.model;
+    manifest.settings.device = inSettings.device;
+    manifest.settings.shifts = inSettings.shifts;
+    manifest.settings.overlap = inSettings.overlap;
+    manifest.settings.segmentSeconds = inSettings.segmentSeconds;
+    manifest.settings.int24 = inSettings.int24;
+    manifest.settings.clipMode = "rescale";
+    manifest.model.name = inSettings.model;
+    manifest.model.repo = "adefossez/HTDemucs-6s";
+    manifest.model.revision = inSettings.modelRevision;
+    manifest.model.checkpoints.push_back({"fixture.ckpt", std::string(64, 'c'), 1});
+    manifest.runtime.pythonVersion = "fixture";
+    manifest.runtime.demucsVersion = "fixture";
+    manifest.runtime.torchVersion = "fixture";
+    manifest.stems.push_back({"drums", "Drums", "drums.wav", StemSet::digestFile(stem_file, &error),
+                              stem_file.getSize(), 16000.0, 1, 64000});
+    check(manifest.valid(&error), "saved-set fixture manifest is valid: " + error);
+    check(StemSet::writeManifest(StemSet::manifestFileFor(set_directory), manifest, &error),
+          "saved-set fixture manifest writes: " + error);
+    return set_directory;
+}
+
+juce::File writeStemWav(const juce::File& inDirectory, const juce::String& inName, double inSampleRate,
+                        int inChannels, int inFrames)
+{
+    const juce::File file = inDirectory.getChildFile(inName);
+    file.deleteFile();
+
+    juce::WavAudioFormat format;
+    std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream>(file);
+    auto writer = format.createWriterFor(stream,
+                                         juce::AudioFormatWriterOptions()
+                                             .withSampleRate(inSampleRate)
+                                             .withNumChannels(inChannels)
+                                             .withBitsPerSample(16));
+
+    if (writer == nullptr) {
+        return {};
+    }
+
+    juce::AudioBuffer<float> buffer(inChannels, inFrames);
+    buffer.clear();
+    writer->writeFromAudioSampleBuffer(buffer, 0, inFrames);
+    writer.reset();
+    return file;
+}
+
+StemSet::Manifest makeManifestForStemFiles(
+    const std::vector<std::pair<std::string, juce::File>>& inStems, double inSourceDurationSeconds)
+{
+    StemSet::Manifest manifest;
+    std::string error;
+    manifest.setId = "set-" + juce::Uuid().toString().toStdString();
+    manifest.createdAtUnixMs = BatchJob::currentUnixMs();
+    manifest.source.path = "/tmp/nn-stem-alignment-source.wav";
+    manifest.source.contentHash = std::string(64, 'a');
+    manifest.source.sizeBytes = 1;
+    manifest.source.sampleRate = 16000.0;
+    manifest.source.channels = 1;
+    manifest.source.frames = 64000;
+    manifest.source.durationSeconds = inSourceDurationSeconds;
+    manifest.settings.model = "htdemucs";
+    manifest.settings.device = "cpu";
+    manifest.settings.shifts = 1;
+    manifest.settings.overlap = 0.25;
+    manifest.settings.segmentSeconds = 0.0;
+    manifest.settings.int24 = true;
+    manifest.settings.clipMode = "rescale";
+    manifest.model.name = "htdemucs";
+    manifest.model.repo = "adefossez/HTDemucs";
+    manifest.model.revision = "fixture";
+    manifest.model.checkpoints.push_back({"fixture.ckpt", std::string(64, 'c'), 1});
+    manifest.runtime.pythonVersion = "fixture";
+    manifest.runtime.demucsVersion = "fixture";
+    manifest.runtime.torchVersion = "fixture";
+
+    for (const auto& [id, file]: inStems) {
+        double sample_rate = 0.0;
+        int channels = 0;
+        std::int64_t frames = 0;
+
+        if (!StemSet::probeWav(file, sample_rate, channels, frames, &error)) {
+            check(false, "alignment fixture stem probes: " + error);
+            continue;
+        }
+
+        const std::string hash = StemSet::digestFile(file, &error);
+        check(hash.size() == 64, "alignment fixture stem hashes: " + error);
+        manifest.stems.push_back(
+            {id, id, file.getFileName().toStdString(), hash, file.getSize(), sample_rate, channels, frames});
+    }
+
+    check(manifest.valid(&error), "alignment fixture manifest is valid: " + error);
+    return manifest;
+}
+
+bool allStatusesValid(const std::vector<StemSet::StemStatus>& inStatuses)
+{
+    return !inStatuses.empty() && std::all_of(inStatuses.begin(), inStatuses.end(),
+                                              [](const StemSet::StemStatus& inStatus) {
+                                                  return inStatus.valid;
+                                              });
+}
+
+void testStemSetValidationAcceptsAlignedStems()
+{
+    const juce::File directory = uniqueTestDirectory("stem-alignment-valid");
+    const std::vector<std::pair<std::string, juce::File>> stems = {
+        {"drums", writeStemWav(directory, "drums.wav", 16000.0, 1, 64000)},
+        {"bass", writeStemWav(directory, "bass.wav", 16000.0, 1, 64000)},
+    };
+    const StemSet::Manifest manifest = makeManifestForStemFiles(stems, 4.0);
+
+    check(allStatusesValid(StemSet::validateStemFiles(directory, manifest, true)),
+          "aligned saved stems pass validation");
+
+    directory.deleteRecursively();
+}
+
+void testStemSetValidationRejectsMismatchedStemHeaders()
+{
+    const juce::File directory = uniqueTestDirectory("stem-alignment-mismatch");
+    const std::vector<std::pair<std::string, juce::File>> stems = {
+        {"drums", writeStemWav(directory, "drums.wav", 16000.0, 1, 64000)},
+        {"bass", writeStemWav(directory, "bass.wav", 16000.0, 1, 63000)},
+        {"other", writeStemWav(directory, "other.wav", 32000.0, 1, 128000)},
+        {"vocals", writeStemWav(directory, "vocals.wav", 16000.0, 2, 64000)},
+    };
+    const StemSet::Manifest manifest = makeManifestForStemFiles(stems, 4.0);
+    const auto statuses = StemSet::validateStemFiles(directory, manifest, true);
+
+    check(statuses.size() == stems.size() && statuses.front().valid,
+          "the common-header reference stem remains valid");
+    check(statuses.size() == stems.size() && !statuses[1].valid
+              && statuses[1].error.find("common sample rate, channel count and frame count") != std::string::npos,
+          "a different frame count is rejected");
+    check(statuses.size() == stems.size() && !statuses[2].valid
+              && statuses[2].error.find("common sample rate, channel count and frame count") != std::string::npos,
+          "a different sample rate is rejected");
+    check(statuses.size() == stems.size() && !statuses[3].valid
+              && statuses[3].error.find("common sample rate, channel count and frame count") != std::string::npos,
+          "a different channel count is rejected");
+
+    directory.deleteRecursively();
+}
+
+void testStemSetValidationRejectsSourceDurationMismatch()
+{
+    const juce::File directory = uniqueTestDirectory("stem-alignment-duration");
+    const std::vector<std::pair<std::string, juce::File>> stems = {
+        {"drums", writeStemWav(directory, "drums.wav", 16000.0, 1, 64002)},
+        {"bass", writeStemWav(directory, "bass.wav", 16000.0, 1, 64002)},
+    };
+    const StemSet::Manifest manifest = makeManifestForStemFiles(stems, 4.0);
+    const auto statuses = StemSet::validateStemFiles(directory, manifest, true);
+
+    check(statuses.size() == stems.size()
+              && std::all_of(statuses.begin(), statuses.end(), [](const StemSet::StemStatus& inStatus) {
+                     return !inStatus.valid
+                            && inStatus.error.find("duration does not match the source duration") != std::string::npos;
+                 }),
+          "a source-duration mismatch beyond one stem frame is rejected");
+
+    directory.deleteRecursively();
+}
+
+void testStemSetValidationAllowsResampledAlignedStems()
+{
+    const juce::File directory = uniqueTestDirectory("stem-alignment-resampled");
+    const std::vector<std::pair<std::string, juce::File>> stems = {
+        {"drums", writeStemWav(directory, "drums.wav", 48000.0, 2, 192000)},
+        {"bass", writeStemWav(directory, "bass.wav", 48000.0, 2, 192000)},
+    };
+    const StemSet::Manifest manifest = makeManifestForStemFiles(stems, 4.0);
+
+    check(allStatusesValid(StemSet::validateStemFiles(directory, manifest, true)),
+          "resampled stems aligned to the source duration pass validation");
+
+    directory.deleteRecursively();
+}
+
+void testStemControllerRejectsAdapterMetadataMismatchBeforePublication()
+{
+    const juce::File source = writeMonoWav("nn-stem-metadata-mismatch-" + juce::Uuid().toString() + ".wav",
+                                           makeStepAudio(0.2));
+    const juce::File storage = uniqueTestDirectory("stem-metadata-mismatch");
+    const juce::File cache = uniqueTestDirectory("stem-metadata-mismatch-cache");
+    const juce::File script = writeFakeAdapterScript(
+        storage, "metadata-mismatch.sh",
+        "status_write \"separating\" 0 \"fake metadata mismatch adapter\"\n"
+        "cp \"$input\" \"$staging/drums.wav\"\n"
+        "cat > \"$staging/run-info.json\" <<EOF\n"
+        "{\n"
+        "  \"model\": {\"name\": \"$model\", \"repo\": \"adefossez/HTDemucs\", \"revision\": \"$revision\",\n"
+        "             \"checkpoints\": [{\"filename\": \"fake.ckpt\", "
+        "\"sha256\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\", "
+        "\"sizeBytes\": 1}]},\n"
+        "  \"runtime\": {\"pythonVersion\": \"fake\", \"demucsVersion\": \"fake\", "
+        "\"torchVersion\": \"fake\"},\n"
+        "  \"settings\": {\"model\": \"$model\", \"device\": \"$device\", \"shifts\": $shifts, "
+        "\"overlap\": $overlap, \"segmentSeconds\": $segment, \"int24\": $int24, "
+        "\"clipMode\": \"rescale\"},\n"
+        "  \"source\": {\"sampleRate\": 16000, \"channels\": 1, \"frames\": 64000},\n"
+        "  \"stems\": [{\"id\": \"drums\", \"filename\": \"drums.wav\", \"sampleRate\": 16000, "
+        "\"channels\": 1, \"frames\": 63000}]\n"
+        "}\n"
+        "EOF\n"
+        "status_write \"done\" 1 \"fake separation complete\"\n");
+    auto settings = fakeDemucsSettings(script, storage, cache);
+    settings.model = "htdemucs";
+
+    NeuralNoteAudioProcessor processor;
+    auto& controller = processor.getStemWorkflowController();
+
+    juce::File staging;
+    std::int64_t pid = 0;
+    check(startFakeSeparation(controller, source, storage, settings, staging, pid),
+          "metadata-mismatch fake child launched");
+    check(pumpUntil([&controller] {
+              return controller.state() == StemWorkflowController::State::Failed;
+          }, 15000), "metadata mismatch fails before publication");
+    check(waitForChildToDisappear(pid, 3000), "metadata-mismatch child has exited");
+    check(controller.message().contains("failed validation"),
+          "metadata mismatch is rejected by saved-set validation");
+    check(StemSet::findSetDirectories(storage).empty(),
+          "metadata mismatch publishes no saved set");
+    check(!controller.manifest().has_value() && controller.setDirectory() == juce::File(),
+          "metadata mismatch exposes no results");
+
+    source.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+
+struct FakeActiveStemOperation
+{
+    bool isBusy() const { return true; }
+};
+
+void testTranscriptionStartGuardRefusesActiveStemOperation()
+{
+    const FakeActiveStemOperation fake_active_operation;
+
+    check(!TranscriptionStartGuard::canStart(true, false, false, false, fake_active_operation.isBusy()),
+          "a fake active stem operation blocks a transcription start");
+    check(TranscriptionStartGuard::canStart(true, false, false, false, false),
+          "the same start is eligible while the stem operation is idle");
+}
+
+void testStemControllerPollsWhileSilentChildRunsAndCancelsQuickly()
+{
+    const juce::File source = writeMonoWav("nn-stem-silent-source-" + juce::Uuid().toString() + ".wav",
+                                           makeStepAudio(0.2));
+    const juce::File storage = uniqueTestDirectory("stem-silent");
+    const juce::File cache = uniqueTestDirectory("stem-silent-cache");
+    const juce::File script = writeFakeAdapterScript(
+        storage, "silent.sh",
+        "status_write \"separating\" 0 \"fake silent adapter\"\n"
+                "exec sleep 8\n");
+    const auto settings = fakeDemucsSettings(script, storage, cache);
+
+    NeuralNoteAudioProcessor processor;
+    auto& controller = processor.getStemWorkflowController();
+    CountingTimer timer;
+    timer.startTimer(5);
+
+    juce::File staging;
+    std::int64_t pid = 0;
+    check(startFakeSeparation(controller, source, storage, settings, staging, pid),
+          "silent fake child launched");
+
+    const int ticks_before = timer.mTicks.load();
+    const bool loop_ran = pumpUntil([&timer, ticks_before] {
+        return timer.mTicks.load() >= ticks_before + 10;
+    }, 1000);
+    check(loop_ran, "message-thread callbacks run while a silent child is alive");
+    check(controller.state() == StemWorkflowController::State::Running,
+          "the silent child is still running while the message thread works");
+    check(childIsAlive(pid), "the silent child remains alive");
+
+    writeFakeStatus(staging, "separating", 0.5, "status updated while the child is alive");
+    const bool status_seen = pumpUntil([&controller] {
+        return controller.message().contains("status updated while the child is alive");
+    }, 2000);
+    check(status_seen, "status-file updates are processed while the child is alive");
+    check(controller.state() == StemWorkflowController::State::Running,
+          "a status update does not end the running separation");
+
+    const double cancel_started = juce::Time::getMillisecondCounterHiRes();
+    controller.cancel();
+    const bool cancelled = pumpUntil([&controller] {
+        return controller.state() == StemWorkflowController::State::Cancelled;
+    }, 3000);
+    const double cancel_elapsed = juce::Time::getMillisecondCounterHiRes() - cancel_started;
+    check(cancelled, "cancelling a silent child reaches Cancelled");
+    check(cancel_elapsed < 3000.0, "cancelling does not wait for normal child completion");
+    check(waitForChildToDisappear(pid, 3000), "the cancelled child process is gone");
+
+    timer.stopTimer();
+    source.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+
+void testStemControllerDrainsLargeOutputWhileChildIsAlive()
+{
+    const juce::File source = writeMonoWav("nn-stem-output-source-" + juce::Uuid().toString() + ".wav",
+                                           makeStepAudio(0.2));
+    const juce::File storage = uniqueTestDirectory("stem-output");
+    const juce::File cache = uniqueTestDirectory("stem-output-cache");
+    const juce::File script = writeFakeAdapterScript(
+        storage, "output.sh",
+        "status_write \"separating\" 0 \"fake output adapter\"\n"
+        "dd if=/dev/zero bs=1024 count=2048 2>/dev/null | tr '\\000' 'x'\n"
+        "printf '\nfake stderr tail\n' >&2\n"
+        "exec sleep 8\n");
+    const auto settings = fakeDemucsSettings(script, storage, cache);
+
+    NeuralNoteAudioProcessor processor;
+    auto& controller = processor.getStemWorkflowController();
+
+    juce::File staging;
+    std::int64_t pid = 0;
+    check(startFakeSeparation(controller, source, storage, settings, staging, pid),
+          "large-output fake child launched");
+
+    CountingTimer timer;
+    timer.startTimer(5);
+    constexpr int payload_bytes = 2 * 1024 * 1024;
+    const juce::File log = staging.getChildFile("separation.log");
+    // The complete payload fills read blocks. The short stderr tail need not be returned by
+    // fread until EOF, so test it only after cancellation has closed the pipe.
+    const bool drained = pumpUntil([&log, &controller, &timer] {
+        return log.existsAsFile() && log.getSize() >= payload_bytes
+               && controller.state() == StemWorkflowController::State::Running
+               && timer.mTicks.load() >= 5;
+    }, 5000);
+    check(drained, "output larger than the pipe buffer is drained while the child is alive");
+
+    if (!drained) {
+        std::cout << "DEBUG large-output size=" << (log.existsAsFile() ? log.getSize() : -1)
+                  << " state=" << static_cast<int>(controller.state()) << " pid=" << pid
+                  << " alive=" << childIsAlive(pid) << std::endl;
+    }
+    check(controller.state() == StemWorkflowController::State::Running,
+          "draining output does not block the message thread or finish the child");
+    check(childIsAlive(pid), "the output-writing child remains alive after its output is drained");
+
+    controller.cancel();
+    check(pumpUntil([&controller] {
+              return controller.state() == StemWorkflowController::State::Cancelled;
+          }, 3000), "large-output child cancels");
+    check(waitForChildToDisappear(pid, 3000), "large-output child is gone after cancel");
+    timer.stopTimer();
+
+    const juce::String captured = log.loadFileAsString();
+    const juce::String tail("\nfake stderr tail\n");
+    check(captured.length() == payload_bytes + tail.length()
+              && captured.substring(0, payload_bytes).containsOnly("x") && captured.endsWith(tail),
+          "cancellation settles the drain and preserves the complete stdout payload and short stderr tail");
+
+    source.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+
+void testStemControllerSuccessfulFakeSeparationPublishesSixStems(bool inTwoGuitars = false, bool inStereo = false)
+{
+    const juce::File source = writeMonoWav("nn-stem-success-source-" + juce::Uuid().toString() + ".wav",
+                                           makeStepAudio(0.2), inTwoGuitars || inStereo ? 2 : 1);
+    const juce::File storage = uniqueTestDirectory("stem-success");
+    const juce::File cache = uniqueTestDirectory("stem-success-cache");
+    const juce::File script = writeFakeAdapterScript(
+        storage, "success.sh",
+        juce::String("channels=") + (inTwoGuitars || inStereo ? "2\n" : "1\n") +
+        "status_write \"separating\" 0 \"fake success adapter\"\n"
+        "for stem in drums bass other vocals guitar piano; do cp \"$input\" \"$staging/$stem.wav\"; done\n"
+        "printf 'fake stdout line\\n'\n"
+        "printf 'fake stderr line\\n' >&2\n"
+        "stems=\"\"\n"
+        "sep=\"\"\n"
+        "for stem in drums bass other vocals guitar piano; do\n"
+        "  stems=\"$stems$sep{\\\"id\\\":\\\"$stem\\\",\\\"filename\\\":\\\"$stem.wav\\\","
+        "\\\"sampleRate\\\":16000,\\\"channels\\\":$channels,\\\"frames\\\":64000}\"\n"
+        "  sep=\",\"\n"
+        "done\n"
+        "cat > \"$staging/run-info.json\" <<EOF\n"
+        "{\n"
+        "  \"model\": {\"name\": \"$model\", \"repo\": \"adefossez/HTDemucs-6s\", \"revision\": \"$revision\",\n"
+        "             \"checkpoints\": [{\"filename\": \"fake.ckpt\", "
+        "\"sha256\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\", "
+        "\"sizeBytes\": 1}]},\n"
+        "  \"runtime\": {\"pythonVersion\": \"fake\", \"demucsVersion\": \"fake\", "
+        "\"torchVersion\": \"fake\"},\n"
+        "  \"settings\": {\"model\": \"$model\", \"device\": \"$device\", \"shifts\": $shifts, "
+        "\"overlap\": $overlap, \"segmentSeconds\": $segment, \"int24\": $int24, "
+        "\"clipMode\": \"rescale\"},\n"
+        "  \"source\": {\"sampleRate\": 16000, \"channels\": $channels, \"frames\": 64000},\n"
+        "  \"stems\": [$stems]\n"
+        "}\n"
+        "EOF\n"
+        "status_write \"done\" 1 \"fake separation complete\"\n");
+    auto settings = fakeDemucsSettings(script, storage, cache);
+    settings.twoGuitars = inTwoGuitars;
+
+    NeuralNoteAudioProcessor processor;
+    auto& controller = processor.getStemWorkflowController();
+
+    juce::File staging;
+    std::int64_t pid = 0;
+    check(startFakeSeparation(controller, source, storage, settings, staging, pid),
+          "successful fake child launched");
+
+    const bool ready = pumpUntil([&controller] {
+        return controller.state() == StemWorkflowController::State::Ready
+               || controller.state() == StemWorkflowController::State::Failed;
+    }, 15000);
+    check(ready, "successful fake separation settles");
+    check(controller.state() == StemWorkflowController::State::Ready,
+          "successful fake separation publishes a saved set");
+    check(waitForChildToDisappear(pid, 3000), "successful fake child has exited");
+
+    const std::vector<juce::File> sets = StemSet::findSetDirectories(storage);
+    check(sets.size() == 1, "successful fake separation publishes exactly one set");
+
+    if (sets.size() == 1) {
+        std::string error;
+        const auto manifest = StemSet::readManifest(StemSet::manifestFileFor(sets.front()), &error);
+        check(manifest.has_value(), "published set manifest is readable: " + error);
+        check(manifest.has_value() && manifest->stems.size() == (inTwoGuitars ? 8 : 6),
+              "published set contains native stems and the requested guitar estimates");
+
+        if (manifest.has_value()) {
+            const auto statuses = StemSet::validateStemFiles(sets.front(), *manifest, true);
+            bool all_valid = statuses.size() == (inTwoGuitars ? 8 : 6);
+
+            for (const auto& status: statuses) {
+                all_valid = all_valid && status.valid;
+            }
+
+            check(all_valid, "all six published stems are valid");
+        }
+
+        const juce::String log_text = sets.front().getChildFile("separation.log").loadFileAsString();
+        check(log_text.contains("fake stdout line"), "stdout is captured in the separation log");
+        check(log_text.contains("fake stderr line"), "stderr is captured in the separation log");
+
+        if (!inTwoGuitars && !inStereo) {
+            // The legacy mono set must not be advertised as two independent stereo sources.
+            check(!controller.splitSavedGuitars(storage, &error), "mono native sets cannot be spatially split");
+        } else if (inTwoGuitars) {
+            const auto originalDirectory = controller.setDirectory();
+            const auto originalIdentity = controller.manifest()->setId;
+            // Reuse does not need the configured runtime, input file or model cache.
+            source.deleteFile();
+            script.deleteFile();
+            cache.deleteRecursively();
+            check(controller.openSet(originalDirectory, &error), "derived saved set reopens without a runtime or original mix");
+            check(pumpUntil([&] { return !controller.isBusy(); }, 5000), "derived saved-set validation settles");
+            check(controller.state() == StemWorkflowController::State::Ready
+                  && controller.manifest()->setId == originalIdentity, "reopening preserves the two-guitar source identity");
+            check(controller.manifest()->findStem("guitar_1") && controller.manifest()->findStem("guitar_2"),
+                  "both guitar sources survive saved-set reopening");
+        } else {
+            const auto oldDirectory = controller.setDirectory();
+            const auto oldId = controller.manifest()->setId;
+            source.deleteFile(); script.deleteFile(); cache.deleteRecursively();
+            check(controller.splitSavedGuitars(storage, &error), "saved stereo stems split without a runtime: " + error);
+            check(pumpUntil([&] { return !controller.isBusy(); }, 15000), "native-only guitar derivation settles");
+            check(controller.state() == StemWorkflowController::State::Ready
+                  && controller.manifest()->stems.size() == 8 && controller.manifest()->setId != oldId,
+                  "saved guitar derivation publishes a distinct eight-source set");
+            const auto oldManifest = StemSet::readManifest(StemSet::manifestFileFor(oldDirectory), &error);
+            check(oldManifest && oldManifest->stems.size() == 6 && oldManifest->setId == oldId,
+                  "the original native saved set remains unchanged");
+            if (controller.manifest() && controller.manifest()->stems.size() == 8) {
+                BatchQueueController batch(processor, storage.getChildFile("guitar-queue.json"));
+                batch.setInferenceFunction([](const BatchJob::Configuration&, const juce::File&,
+                                               const BatchTranscriptionAdapter::CancelQuery&,
+                                               std::vector<NoteEvent>& out, std::string&) {
+                    out = {makeNote(1.0, 1.5, 60)}; // Identical simultaneous note in both source parts.
+                    return true;
+                });
+                for (const auto* id : {"guitar_1", "guitar_2"}) {
+                    const auto* stem = controller.manifest()->findStem(id);
+                    auto job = makeBatchQueueJob(controller.setDirectory().getChildFile(juce::String(stem->relativePath)), storage, id);
+                    job.stemProvenance = BatchJob::StemProvenance {
+                        .setId = controller.manifest()->setId, .stemId = id,
+                        .originalSourceHash = controller.manifest()->source.contentHash,
+                        .stemContentHash = stem->contentHash, .sourceOffsetSeconds = 0.0,
+                    };
+                    check(batch.addJob(job, &error), "a derived guitar source queues independently: " + error);
+                }
+                batch.startDispatch(); pump(batch, 200);
+                std::set<std::string> outputNames, sourceIds;
+                for (const auto& job : batch.document().jobs) {
+                    check(job.state == BatchJob::State::Completed, "each guitar completes independently with injected notes");
+                    const auto midi = storage.getChildFile(juce::String(job.artifacts.baseMidiName));
+                    check(BatchOutputs::validateMidiFile(midi).noteCount == 1,
+                          "the identical note is retained in each guitar MIDI, not deduplicated across sources");
+                    juce::MidiFile mf;
+                    auto input = midi.createInputStream();
+                    check(input && mf.readFrom(*input), "derived guitar MIDI parses");
+                    mf.convertTimestampTicksToSeconds();
+                    for (int track = 0; track < mf.getNumTracks(); ++track)
+                        for (int i = 0; i < mf.getTrack(track)->getNumEvents(); ++i) {
+                            const auto& message = mf.getTrack(track)->getEventPointer(i)->message;
+                            if (message.isNoteOn()) check(std::abs(message.getTimeStamp() - 1.0) < .001,
+                                                         "both guitar results keep their shared elapsed origin");
+                        }
+                    const auto saved = BatchOutputs::readManifest(storage.getChildFile(BatchOutputs::manifestNameFor(job.artifacts.baseMidiName)), &error);
+                    check(saved && saved->stemProvenance && saved->stemProvenance->stemId == job.stemProvenance->stemId,
+                          "export retains the guitar source provenance");
+                    outputNames.insert(job.artifacts.baseMidiName); sourceIds.insert(job.stemProvenance->stemId);
+                }
+                check(outputNames.size() == 2 && sourceIds.size() == 2, "both guitar performances retain distinct output and source identities");
+            }
+        }
+    }
+
+    source.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+
+void testStemControllerFailedFakeSeparationKeepsDiagnostics()
+{
+    const juce::File source = writeMonoWav("nn-stem-failure-source-" + juce::Uuid().toString() + ".wav",
+                                           makeStepAudio(0.2));
+    const juce::File storage = uniqueTestDirectory("stem-failure");
+    const juce::File cache = uniqueTestDirectory("stem-failure-cache");
+    const juce::File script = writeFakeAdapterScript(
+        storage, "failure.sh",
+        "status_write \"separating\" 0 \"fake failure detail\"\n"
+        "printf 'fake failure stdout\\n'\n"
+        "printf 'fake failure stderr\\n' >&2\n"
+        "status_write \"failed\" 0 \"fake failure detail\"\n"
+        "exit 7\n");
+    const auto settings = fakeDemucsSettings(script, storage, cache);
+
+    NeuralNoteAudioProcessor processor;
+    auto& controller = processor.getStemWorkflowController();
+
+    juce::File staging;
+    std::int64_t pid = 0;
+    check(startFakeSeparation(controller, source, storage, settings, staging, pid),
+          "failing fake child launched");
+
+    const bool failed = pumpUntil([&controller] {
+        return controller.state() == StemWorkflowController::State::Failed;
+    }, 5000);
+    check(failed, "a non-zero fake child exit settles as Failed");
+    check(controller.message().contains("fake failure detail"), "failure keeps the adapter's detail");
+    check(waitForChildToDisappear(pid, 3000), "failed fake child has exited");
+    check(StemSet::findSetDirectories(storage).empty(), "a failed separation publishes no set");
+
+    if (staging != juce::File()) {
+        const juce::String log_text = staging.getChildFile("separation.log").loadFileAsString();
+        check(log_text.contains("fake failure stdout"), "failed child stdout is retained");
+        check(log_text.contains("fake failure stderr"), "failed child stderr is retained");
+    }
+
+    source.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+
+void testStemControllerDestructionStopsRunningFakeChild()
+{
+    const juce::File source = writeMonoWav("nn-stem-destroy-source-" + juce::Uuid().toString() + ".wav",
+                                           makeStepAudio(0.2));
+    const juce::File storage = uniqueTestDirectory("stem-destroy");
+    const juce::File cache = uniqueTestDirectory("stem-destroy-cache");
+    const juce::File script = writeFakeAdapterScript(
+        storage, "destroy.sh",
+        "status_write \"separating\" 0 \"fake destroy adapter\"\n"
+                "exec sleep 8\n");
+    const auto settings = fakeDemucsSettings(script, storage, cache);
+    const auto callbacks = std::make_shared<std::atomic<int>>(0);
+    juce::File staging;
+    std::int64_t pid = 0;
+
+    {
+        NeuralNoteAudioProcessor processor;
+        auto& controller = processor.getStemWorkflowController();
+        controller.setOnChanged([callbacks] { ++*callbacks; });
+        check(startFakeSeparation(controller, source, storage, settings, staging, pid),
+              "child for destruction test launched");
+    }
+
+    check(waitForChildToDisappear(pid, 3000), "controller destruction kills the running child");
+    const int callbacks_at_destruction = callbacks->load();
+    pumpFor(200);
+    check(callbacks->load() == callbacks_at_destruction,
+          "no controller callback runs after destruction");
+
+    source.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+void testStemControllerCancelledPreparationCallbackNeverLaunches()
+{
+    const juce::File source_a = writeMonoWav("nn-stem-stale-prepare-a-" + juce::Uuid().toString() + ".wav",
+                                             makeStepAudio(0.2));
+    const juce::File source_b = writeMonoWav("nn-stem-stale-prepare-b-" + juce::Uuid().toString() + ".wav",
+                                             makeStepAudio(0.3));
+    const juce::File storage_a = uniqueTestDirectory("stem-stale-prepare-a");
+    const juce::File storage_b = uniqueTestDirectory("stem-stale-prepare-b");
+    const juce::File cache_a = uniqueTestDirectory("stem-stale-prepare-cache-a");
+    const juce::File cache_b = uniqueTestDirectory("stem-stale-prepare-cache-b");
+    const juce::File script_a = writeFakeAdapterScript(
+        storage_a, "stale-prepare.sh",
+        "status_write \"separating\" 0 \"stale preparation adapter\"\n"
+        "exec sleep 8\n");
+    const juce::File script_b = writeFakeAdapterScript(
+        storage_b, "next-operation.sh",
+        "status_write \"separating\" 0 \"next operation adapter\"\n"
+        "exec sleep 8\n");
+    const auto settings_a = fakeDemucsSettings(script_a, storage_a, cache_a);
+    const auto settings_b = fakeDemucsSettings(script_b, storage_b, cache_b);
+    ControlledWorkerGate gate({"prepare-complete"});
+    std::string error;
+
+    {
+        NeuralNoteAudioProcessor processor;
+        auto& controller = processor.getStemWorkflowController();
+        StemWorkflowTestAccess::setWorkerGate(controller, [&gate](const char* inStage) { gate(inStage); });
+
+        check(controller.startSeparation(source_a, settings_a, &error),
+              "cancelled preparation fixture starts: " + error);
+        check(gate.waitUntilReached("prepare-complete", 5000),
+              "the first preparation is paused before its completion callback");
+
+        controller.cancel();
+        check(controller.state() == StemWorkflowController::State::Cancelled,
+              "cancelling preparation settles before the old callback is released");
+
+        check(controller.startSeparation(source_b, settings_b, &error),
+              "a new preparation starts after cancelling the first: " + error);
+        const std::uint64_t next_id = StemWorkflowTestAccess::operationId(controller);
+
+        gate.release("prepare-complete");
+
+        check(pumpUntil([&controller] {
+                  return controller.state() == StemWorkflowController::State::Running;
+              }, 5000), "the next operation reaches Running");
+        check(pumpUntil([&storage_b] {
+                  return readChildPid(storage_b.getChildFile("child.pid")) > 0;
+              }, 5000), "the next operation launches its own child");
+        pumpFor(100);
+
+        check(StemWorkflowTestAccess::operationId(controller) == next_id,
+              "the next operation still owns the controller");
+        check(controller.state() == StemWorkflowController::State::Running,
+              "the stale preparation callback cannot change the next operation's state");
+        check(!storage_a.getChildFile("child.pid").existsAsFile()
+                  && !storage_a.getChildFile("child-staging.txt").existsAsFile(),
+              "the cancelled preparation never launches its child");
+        check(StemSet::findSetDirectories(storage_a).empty(),
+              "the cancelled preparation publishes no saved set");
+
+        controller.cancel();
+        check(pumpUntil([&controller] {
+                  return controller.state() == StemWorkflowController::State::Cancelled;
+              }, 3000), "the next operation cancels for cleanup");
+        check(waitForChildToDisappear(readChildPid(storage_b.getChildFile("child.pid")), 3000),
+              "the next operation's child exits during cleanup");
+    }
+
+    source_a.deleteFile();
+    source_b.deleteFile();
+    storage_a.deleteRecursively();
+    storage_b.deleteRecursively();
+    cache_a.deleteRecursively();
+    cache_b.deleteRecursively();
+}
+
+void testStemControllerStaleMatchCallbacksDoNotChangeNextOperation()
+{
+    const juce::File source_a = writeMonoWav("nn-stem-stale-match-a-" + juce::Uuid().toString() + ".wav",
+                                             makeStepAudio(0.2));
+    const juce::File source_b = writeMonoWav("nn-stem-stale-match-b-" + juce::Uuid().toString() + ".wav",
+                                             makeStepAudio(0.4));
+    const juce::File storage = uniqueTestDirectory("stem-stale-match");
+    const juce::File cache = uniqueTestDirectory("stem-stale-match-cache");
+    const juce::File next_script = writeFakeAdapterScript(
+        storage, "next-under-stale-match.sh",
+        "status_write \"separating\" 0 \"next operation adapter\"\n"
+        "exec sleep 8\n");
+    const auto match_settings = fakeDemucsSettings(next_script, storage, cache);
+    const auto next_settings = fakeDemucsSettings(next_script, storage, cache);
+
+    const auto assert_next_operation_survives = [&](StemWorkflowController& inController,
+                                                    const juce::File& inStorage,
+                                                    const char* inWhat) {
+        check(pumpUntil([&inController] {
+                  return inController.state() == StemWorkflowController::State::Running;
+              }, 5000), std::string(inWhat) + ": the next operation reaches Running");
+        check(pumpUntil([&inStorage] {
+                  return readChildPid(inStorage.getChildFile("child.pid")) > 0;
+              }, 5000), std::string(inWhat) + ": the next operation launches its child");
+        pumpFor(100);
+        check(inController.state() == StemWorkflowController::State::Running,
+              std::string(inWhat) + ": the stale match callback cannot change the next state");
+        check(!inController.manifest().has_value() && inController.setDirectory() == juce::File(),
+              std::string(inWhat) + ": the stale match callback cannot publish results");
+        check(childIsAlive(readChildPid(inStorage.getChildFile("child.pid"))),
+              std::string(inWhat) + ": the stale match callback cannot stop the next child");
+        check(StemWorkflowTestAccess::holdsStorageLock(inController),
+              std::string(inWhat) + ": the stale match callback cannot release the next lock");
+        inController.cancel();
+        check(pumpUntil([&inController] {
+                  return inController.state() == StemWorkflowController::State::Cancelled;
+              }, 3000), std::string(inWhat) + ": the next operation cancels for cleanup");
+        check(waitForChildToDisappear(readChildPid(inStorage.getChildFile("child.pid")), 3000),
+              std::string(inWhat) + ": the next child exits during cleanup");
+    };
+
+    // A found match queued before cancellation.
+    {
+        writeSavedSetFixture(storage, source_a, match_settings);
+        ControlledWorkerGate gate({"match-found"});
+        std::string error;
+        NeuralNoteAudioProcessor processor;
+        auto& controller = processor.getStemWorkflowController();
+        StemWorkflowTestAccess::setWorkerGate(controller, [&gate](const char* inStage) { gate(inStage); });
+
+        check(controller.findMatchingSet(source_a, match_settings, &error),
+              "matching fixture starts: " + error);
+        check(gate.waitUntilReached("match-found", 5000),
+              "a found match is paused before its completion callback");
+        controller.cancel();
+        check(controller.state() == StemWorkflowController::State::Cancelled,
+              "cancelling a found match settles immediately");
+        check(controller.startSeparation(source_b, next_settings, &error),
+              "the next operation starts after a cancelled found match: " + error);
+        gate.release("match-found");
+        assert_next_operation_survives(controller, storage, "stale match-found");
+    }
+
+    // A no-match result queued before cancellation.
+    {
+        const juce::File empty_storage = uniqueTestDirectory("stem-stale-no-match");
+        const juce::File empty_cache = uniqueTestDirectory("stem-stale-no-match-cache");
+        const juce::File script = writeFakeAdapterScript(
+            empty_storage, "next-under-stale-no-match.sh",
+            "status_write \"separating\" 0 \"next operation adapter\"\n"
+            "exec sleep 8\n");
+        const auto settings = fakeDemucsSettings(script, empty_storage, empty_cache);
+        ControlledWorkerGate gate({"match-none"});
+        std::string error;
+        NeuralNoteAudioProcessor processor;
+        auto& controller = processor.getStemWorkflowController();
+        StemWorkflowTestAccess::setWorkerGate(controller, [&gate](const char* inStage) { gate(inStage); });
+
+        check(controller.findMatchingSet(source_a, settings, &error),
+              "no-match fixture starts: " + error);
+        check(gate.waitUntilReached("match-none", 5000),
+              "a no-match result is paused before its completion callback");
+        controller.cancel();
+        check(controller.state() == StemWorkflowController::State::Cancelled,
+              "cancelling a no-match settles immediately");
+        check(controller.startSeparation(source_b, settings, &error),
+              "the next operation starts after a cancelled no-match: " + error);
+        gate.release("match-none");
+        assert_next_operation_survives(controller, empty_storage, "stale match-none");
+
+        empty_storage.deleteRecursively();
+        empty_cache.deleteRecursively();
+    }
+
+    // A matching error queued before cancellation.
+    {
+        const juce::File error_storage = uniqueTestDirectory("stem-stale-match-error");
+        const juce::File error_cache = uniqueTestDirectory("stem-stale-match-error-cache");
+        const juce::File error_source =
+            writeMonoWav("nn-stem-stale-match-error-" + juce::Uuid().toString() + ".wav", makeStepAudio(0.2));
+        const juce::File script = writeFakeAdapterScript(
+            error_storage, "next-under-stale-match-error.sh",
+            "status_write \"separating\" 0 \"next operation adapter\"\n"
+            "exec sleep 8\n");
+        const auto settings = fakeDemucsSettings(script, error_storage, error_cache);
+        ControlledWorkerGate gate({"match-begin", "match-error"});
+        std::string error;
+        NeuralNoteAudioProcessor processor;
+        auto& controller = processor.getStemWorkflowController();
+        StemWorkflowTestAccess::setWorkerGate(controller, [&gate](const char* inStage) { gate(inStage); });
+
+        check(controller.findMatchingSet(error_source, settings, &error),
+              "matching error fixture starts: " + error);
+        check(gate.waitUntilReached("match-begin", 5000),
+              "the matching worker is paused before its input is removed");
+        error_source.deleteFile();
+        gate.release("match-begin");
+        check(gate.waitUntilReached("match-error", 5000),
+              "a matching error is paused before its completion callback");
+        controller.cancel();
+        check(controller.state() == StemWorkflowController::State::Cancelled,
+              "cancelling a matching error settles immediately");
+        const juce::File next_source =
+            writeMonoWav("nn-stem-stale-match-error-next-" + juce::Uuid().toString() + ".wav", makeStepAudio(0.3));
+        check(controller.startSeparation(next_source, settings, &error),
+              "the next operation starts after a cancelled matching error: " + error);
+        gate.release("match-error");
+        assert_next_operation_survives(controller, error_storage, "stale match-error");
+
+        next_source.deleteFile();
+        error_storage.deleteRecursively();
+        error_cache.deleteRecursively();
+    }
+
+    source_a.deleteFile();
+    source_b.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+
+void testStemControllerStaleValidationFailureCannotReleaseNextResources()
+{
+    const juce::File source_a = writeMonoWav("nn-stem-stale-validation-a-" + juce::Uuid().toString() + ".wav",
+                                             makeStepAudio(0.2));
+    const juce::File source_b = writeMonoWav("nn-stem-stale-validation-b-" + juce::Uuid().toString() + ".wav",
+                                             makeStepAudio(0.35));
+    const juce::File storage = uniqueTestDirectory("stem-stale-validation");
+    const juce::File cache = uniqueTestDirectory("stem-stale-validation-cache");
+    const juce::File failing_script = writeFakeAdapterScript(
+        storage, "validation-failure.sh",
+        "status_write \"separating\" 0 \"fake validation failure\"\n"
+        "exit 0\n");
+    const juce::File next_script = writeFakeAdapterScript(
+        storage, "next-after-validation-failure.sh",
+        "status_write \"separating\" 0 \"next operation adapter\"\n"
+        "exec sleep 8\n");
+    const auto failing_settings = fakeDemucsSettings(failing_script, storage, cache);
+    const auto next_settings = fakeDemucsSettings(next_script, storage, cache);
+    ControlledWorkerGate gate({"validate-error"});
+    std::string error;
+
+    {
+        NeuralNoteAudioProcessor processor;
+        auto& controller = processor.getStemWorkflowController();
+        StemWorkflowTestAccess::setWorkerGate(controller, [&gate](const char* inStage) { gate(inStage); });
+
+        check(controller.startSeparation(source_a, failing_settings, &error),
+              "validation-failure fixture starts: " + error);
+        check(pumpUntilGateReached(gate, "validate-error", 10000),
+              "a validation failure is paused before its completion callback");
+        check(controller.state() == StemWorkflowController::State::Validating,
+              "the failing separation is validating when its callback is paused");
+
+        controller.cancel();
+        check(controller.state() == StemWorkflowController::State::Cancelled,
+              "cancelling validation settles before the stale failure is released");
+
+        check(controller.startSeparation(source_b, next_settings, &error),
+              "the next operation starts after cancelled validation: " + error);
+        gate.release("validate-error");
+
+        check(pumpUntil([&controller] {
+                  return controller.state() == StemWorkflowController::State::Running;
+              }, 5000), "the next operation survives a stale validation failure");
+        check(pumpUntil([&storage] {
+                  return readChildPid(storage.getChildFile("child.pid")) > 0;
+              }, 5000), "the next operation's child starts");
+        pumpFor(100);
+
+        check(controller.state() == StemWorkflowController::State::Running,
+              "the stale validation failure cannot change the next state");
+        check(!controller.manifest().has_value() && controller.setDirectory() == juce::File(),
+              "the stale validation failure cannot publish results");
+        check(childIsAlive(readChildPid(storage.getChildFile("child.pid"))),
+              "the stale validation failure cannot stop the next child");
+        check(StemWorkflowTestAccess::holdsStorageLock(controller),
+              "the stale validation failure cannot release the next lock");
+
+        controller.cancel();
+        check(pumpUntil([&controller] {
+                  return controller.state() == StemWorkflowController::State::Cancelled;
+              }, 3000), "the next operation cancels for cleanup");
+        check(waitForChildToDisappear(readChildPid(storage.getChildFile("child.pid")), 3000),
+              "the next child exits during cleanup");
+    }
+
+    source_a.deleteFile();
+    source_b.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+
+void testStemControllerStaleOpenSetCallbackCannotTouchNextOperation()
+{
+    const juce::File source = writeMonoWav("nn-stem-stale-open-" + juce::Uuid().toString() + ".wav",
+                                           makeStepAudio(0.2));
+    const juce::File next_source = writeMonoWav("nn-stem-stale-open-next-" + juce::Uuid().toString() + ".wav",
+                                                makeStepAudio(0.35));
+    const juce::File storage = uniqueTestDirectory("stem-stale-open");
+    const juce::File cache = uniqueTestDirectory("stem-stale-open-cache");
+    const juce::File next_script = writeFakeAdapterScript(
+        storage, "next-after-open.sh",
+        "status_write \"separating\" 0 \"next operation adapter\"\n"
+        "exec sleep 8\n");
+    const auto settings = fakeDemucsSettings(next_script, storage, cache);
+    const juce::File set_directory = writeSavedSetFixture(storage, source, settings);
+    ControlledWorkerGate gate({"open-complete"});
+    std::string error;
+
+    {
+        NeuralNoteAudioProcessor processor;
+        auto& controller = processor.getStemWorkflowController();
+        StemWorkflowTestAccess::setWorkerGate(controller, [&gate](const char* inStage) { gate(inStage); });
+
+        check(controller.openSet(set_directory, &error), "saved-set opening fixture starts: " + error);
+        check(gate.waitUntilReached("open-complete", 5000),
+              "saved-set validation is paused before its completion callback");
+
+        controller.cancel();
+        check(controller.state() == StemWorkflowController::State::Cancelled,
+              "cancelling saved-set validation settles before the callback is released");
+
+        check(controller.startSeparation(next_source, settings, &error),
+              "the next operation starts after cancelled saved-set validation: " + error);
+        gate.release("open-complete");
+
+        check(pumpUntil([&controller] {
+                  return controller.state() == StemWorkflowController::State::Running;
+              }, 5000), "the next operation survives a stale saved-set callback");
+        check(pumpUntil([&storage] {
+                  return readChildPid(storage.getChildFile("child.pid")) > 0;
+              }, 5000), "the next operation's child starts");
+        pumpFor(100);
+
+        check(controller.state() == StemWorkflowController::State::Running
+                  && !controller.manifest().has_value() && controller.setDirectory() == juce::File(),
+              "the stale saved-set callback cannot publish results");
+        check(childIsAlive(readChildPid(storage.getChildFile("child.pid"))),
+              "the stale saved-set callback cannot stop the next child");
+        check(StemWorkflowTestAccess::holdsStorageLock(controller),
+              "the stale saved-set callback cannot release the next lock");
+
+        controller.cancel();
+        check(pumpUntil([&controller] {
+                  return controller.state() == StemWorkflowController::State::Cancelled;
+              }, 3000), "the next operation cancels for cleanup");
+        check(waitForChildToDisappear(readChildPid(storage.getChildFile("child.pid")), 3000),
+              "the next child exits during cleanup");
+    }
+
+    source.deleteFile();
+    next_source.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+
+void testStemControllerCancelDuringValidationPreventsPublication()
+{
+    const juce::File source = writeMonoWav("nn-stem-cancel-validation-" + juce::Uuid().toString() + ".wav",
+                                           makeStepAudio(0.2));
+    const juce::File storage = uniqueTestDirectory("stem-cancel-validation");
+    const juce::File cache = uniqueTestDirectory("stem-cancel-validation-cache");
+    const juce::File script = writeFakeAdapterScript(
+        storage, "single-stem.sh",
+        "status_write \"separating\" 0 \"fake single-stem adapter\"\n"
+        "cp \"$input\" \"$staging/drums.wav\"\n"
+        "cat > \"$staging/run-info.json\" <<EOF\n"
+        "{\n"
+        "  \"model\": {\"name\": \"$model\", \"repo\": \"adefossez/HTDemucs\", \"revision\": \"$revision\",\n"
+        "             \"checkpoints\": [{\"filename\": \"fake.ckpt\", "
+        "\"sha256\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\", "
+        "\"sizeBytes\": 1}]},\n"
+        "  \"runtime\": {\"pythonVersion\": \"fake\", \"demucsVersion\": \"fake\", "
+        "\"torchVersion\": \"fake\"},\n"
+        "  \"settings\": {\"model\": \"$model\", \"device\": \"$device\", \"shifts\": $shifts, "
+        "\"overlap\": $overlap, \"segmentSeconds\": $segment, \"int24\": $int24, "
+        "\"clipMode\": \"rescale\"},\n"
+        "  \"source\": {\"sampleRate\": 16000, \"channels\": 1, \"frames\": 64000},\n"
+        "  \"stems\": [{\"id\": \"drums\", \"filename\": \"drums.wav\", \"sampleRate\": 16000, "
+        "\"channels\": 1, \"frames\": 64000}]\n"
+        "}\n"
+        "EOF\n"
+        "status_write \"done\" 1 \"fake separation complete\"\n");
+    auto settings = fakeDemucsSettings(script, storage, cache);
+    settings.model = "htdemucs";
+    ControlledWorkerGate gate({"validate-before-publish"});
+    std::string error;
+
+    {
+        NeuralNoteAudioProcessor processor;
+        auto& controller = processor.getStemWorkflowController();
+        StemWorkflowTestAccess::setWorkerGate(controller, [&gate](const char* inStage) { gate(inStage); });
+
+        check(controller.startSeparation(source, settings, &error),
+              "publication fixture starts: " + error);
+        check(pumpUntilGateReached(gate, "validate-before-publish", 15000),
+              "validation reaches the publication commit point with a barrier");
+        check(controller.state() == StemWorkflowController::State::Validating,
+              "the separation is validating before the publication commit point");
+        check(StemSet::findSetDirectories(storage).empty(),
+              "nothing is published before the commit point");
+
+        controller.cancel();
+        check(controller.state() == StemWorkflowController::State::Cancelled,
+              "cancellation before the commit point settles immediately");
+
+        gate.release("validate-before-publish");
+        pumpFor(200);
+
+        check(controller.state() == StemWorkflowController::State::Cancelled,
+              "the cancelled validation cannot publish after cancellation");
+        check(StemSet::findSetDirectories(storage).empty(),
+              "cancellation before the commit point leaves no published set");
+        check(!controller.manifest().has_value() && controller.setDirectory() == juce::File(),
+              "the cancelled validation exposes no results");
+    }
+
+    source.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+
+void testStemControllerDestructionWithPendingPreparationDoesNotLaunch()
+{
+    const juce::File source = writeMonoWav("nn-stem-destroy-pending-" + juce::Uuid().toString() + ".wav",
+                                           makeStepAudio(0.2));
+    const juce::File storage = uniqueTestDirectory("stem-destroy-pending");
+    const juce::File cache = uniqueTestDirectory("stem-destroy-pending-cache");
+    const juce::File script = writeFakeAdapterScript(
+        storage, "destroy-pending.sh",
+        "status_write \"separating\" 0 \"fake destroy adapter\"\n"
+        "exec sleep 8\n");
+    const auto settings = fakeDemucsSettings(script, storage, cache);
+    const auto callbacks = std::make_shared<std::atomic<int>>(0);
+    ControlledWorkerGate gate({"prepare-complete"});
+    std::string error;
+
+    {
+        NeuralNoteAudioProcessor processor;
+        auto& controller = processor.getStemWorkflowController();
+        controller.setOnChanged([callbacks] { ++*callbacks; });
+        StemWorkflowTestAccess::setWorkerGate(controller, [&gate](const char* inStage) { gate(inStage); });
+
+        check(controller.startSeparation(source, settings, &error),
+              "destruction fixture starts: " + error);
+        check(gate.waitUntilReached("prepare-complete", 5000),
+              "preparation is pending before the controller is destroyed");
+        gate.release("prepare-complete");
+    }
+
+    const int callbacks_after_destruction = callbacks->load();
+    pumpFor(200);
+    check(callbacks->load() == callbacks_after_destruction,
+          "no pending preparation callback runs after destruction");
+    check(!storage.getChildFile("child.pid").existsAsFile()
+              && !storage.getChildFile("child-staging.txt").existsAsFile(),
+          "a pending preparation callback cannot launch a child after destruction");
+    check(StemSet::findSetDirectories(storage).empty(),
+          "a pending preparation callback cannot publish after destruction");
+
+    source.deleteFile();
+    storage.deleteRecursively();
+    cache.deleteRecursively();
+}
+
+} // namespace
+
 int main(int, char**)
 {
     const juce::ScopedJuceInitialiser_GUI juce_init;
@@ -1943,6 +3321,27 @@ int main(int, char**)
     testBatchOptionalProposalsPreserveBase();
     testBatchCorruptStoreAndWriteFailureAreVisible();
     testBatchProposalFailureKeepsBaseAndCancelSettlesWorker();
+
+    testStemSetValidationAcceptsAlignedStems();
+    testStemSetValidationRejectsMismatchedStemHeaders();
+    testStemSetValidationRejectsSourceDurationMismatch();
+    testStemSetValidationAllowsResampledAlignedStems();
+    testStemControllerRejectsAdapterMetadataMismatchBeforePublication();
+    testTranscriptionStartGuardRefusesActiveStemOperation();
+
+    testStemControllerPollsWhileSilentChildRunsAndCancelsQuickly();
+    testStemControllerDrainsLargeOutputWhileChildIsAlive();
+    testStemControllerSuccessfulFakeSeparationPublishesSixStems();
+    testStemControllerSuccessfulFakeSeparationPublishesSixStems(true);
+    testStemControllerSuccessfulFakeSeparationPublishesSixStems(false, true);
+    testStemControllerFailedFakeSeparationKeepsDiagnostics();
+    testStemControllerDestructionStopsRunningFakeChild();
+    testStemControllerCancelledPreparationCallbackNeverLaunches();
+    testStemControllerStaleMatchCallbacksDoNotChangeNextOperation();
+    testStemControllerStaleValidationFailureCannotReleaseNextResources();
+    testStemControllerStaleOpenSetCallbackCannotTouchNextOperation();
+    testStemControllerCancelDuringValidationPreventsPublication();
+    testStemControllerDestructionWithPendingPreparationDoesNotLaunch();
 
     if (gFailures > 0) {
         std::cout << gFailures << " check(s) failed" << std::endl;

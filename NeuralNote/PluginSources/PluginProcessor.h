@@ -19,6 +19,7 @@
 #include "InstrumentPresetState.h"
 
 class BatchQueueController;
+class StemWorkflowController;
 class NeuralNoteMainView;
 class NeuralNoteEditor;
 
@@ -112,6 +113,7 @@ public:
 
     Player* getPlayer() const;
     BatchQueueController& getBatchQueueController();
+    StemWorkflowController& getStemWorkflowController();
 
     TranscriptionManager* getTranscriptionManager() const;
 
@@ -169,6 +171,7 @@ private:
     std::unique_ptr<TranscriptionManager> mTranscriptionManager;
     std::unique_ptr<InstrumentMixer> mInstrumentMixer;
     std::unique_ptr<BatchQueueController> mBatchQueue;
+    std::unique_ptr<StemWorkflowController> mStemWorkflow;
 
 #ifdef JUCE_STANDALONE_APPLICATION
     /** Enable the MCP IPC endpoint (Unix socket + dispatcher). Standalone only. */

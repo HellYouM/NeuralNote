@@ -553,6 +553,10 @@ bool Job::valid(std::string* outError) const
         return false;
     }
 
+    if (stemProvenance.has_value() && !stemProvenance->valid(outError)) {
+        return false;
+    }
+
     return source.valid(outError) && configuration.valid(outError);
 }
 
@@ -776,6 +780,17 @@ var toVar(const Artifacts& inArtifacts)
     return var(object);
 }
 
+var toVar(const StemProvenance& inProvenance)
+{
+    auto* object = new juce::DynamicObject();
+    object->setProperty("setId", juce::String(inProvenance.setId));
+    object->setProperty("stemId", juce::String(inProvenance.stemId));
+    object->setProperty("originalSourceHash", juce::String(inProvenance.originalSourceHash));
+    object->setProperty("stemContentHash", juce::String(inProvenance.stemContentHash));
+    object->setProperty("sourceOffsetSeconds", inProvenance.sourceOffsetSeconds);
+    return var(object);
+}
+
 var toVar(const Job& inJob)
 {
     auto* object = new juce::DynamicObject();
@@ -795,6 +810,11 @@ var toVar(const Job& inJob)
 
     object->setProperty("source", toVar(inJob.source));
     object->setProperty("configuration", toVar(inJob.configuration));
+
+    if (inJob.stemProvenance.has_value()) {
+        object->setProperty("stemProvenance", toVar(*inJob.stemProvenance));
+    }
+
     object->setProperty("artifacts", toVar(inJob.artifacts));
 
     juce::Array<var> warnings;
@@ -999,6 +1019,25 @@ std::optional<Job> jobFromVar(const var& inValue, std::string* outError)
 
             job.configuration.inference.modelSize = *parsed_size;
         }
+    }
+
+    if (inValue.hasProperty("stemProvenance")) {
+        const var provenance = inValue["stemProvenance"];
+
+        if (!provenance.isObject()) {
+            return fail("the saved-stem provenance is malformed");
+        }
+
+        StemProvenance parsed;
+
+        if (!readString(provenance, "setId", parsed.setId) || !readString(provenance, "stemId", parsed.stemId)
+            || !readString(provenance, "originalSourceHash", parsed.originalSourceHash)
+            || !readString(provenance, "stemContentHash", parsed.stemContentHash)
+            || !readDouble(provenance, "sourceOffsetSeconds", parsed.sourceOffsetSeconds)) {
+            return fail("the saved-stem provenance is malformed");
+        }
+
+        job.stemProvenance = parsed;
     }
 
     {

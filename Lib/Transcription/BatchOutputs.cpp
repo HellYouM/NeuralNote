@@ -288,6 +288,10 @@ bool Manifest::valid(std::string* outError) const
         return false;
     }
 
+    if (stemProvenance.has_value() && !stemProvenance->valid(outError)) {
+        return false;
+    }
+
     return true;
 }
 
@@ -301,6 +305,11 @@ juce::var toVar(const Manifest& inManifest)
     object->setProperty("sourceContentHash", juce::String(inManifest.sourceContentHash));
     object->setProperty("configurationFingerprint", juce::String(inManifest.configurationFingerprint));
     object->setProperty("configurationJson", juce::String(inManifest.configurationJson));
+
+    if (inManifest.stemProvenance.has_value()) {
+        object->setProperty("stemProvenance", BatchJob::toVar(*inManifest.stemProvenance));
+    }
+
     object->setProperty("codeFingerprint", juce::String(inManifest.codeFingerprint));
     object->setProperty("onsetAlgorithmVersion", inManifest.onsetAlgorithmVersion);
     object->setProperty("dynamicsEstimatorVersion", inManifest.dynamicsEstimatorVersion);
@@ -368,6 +377,25 @@ std::optional<Manifest> manifestFromVar(const var& inValue, std::string* outErro
         || !readString(inValue, "musicalReview", manifest.musicalReview)
         || !readDouble(inValue, "createdAtUnixMs", manifest.createdAtUnixMs)) {
         return fail("a manifest field has the wrong type");
+    }
+
+    if (inValue.hasProperty("stemProvenance")) {
+        const var provenance = inValue["stemProvenance"];
+
+        if (!provenance.isObject()) {
+            return fail("the saved-stem provenance is malformed");
+        }
+
+        BatchJob::StemProvenance parsed;
+
+        if (!readString(provenance, "setId", parsed.setId) || !readString(provenance, "stemId", parsed.stemId)
+            || !readString(provenance, "originalSourceHash", parsed.originalSourceHash)
+            || !readString(provenance, "stemContentHash", parsed.stemContentHash)
+            || !readDouble(provenance, "sourceOffsetSeconds", parsed.sourceOffsetSeconds)) {
+            return fail("the saved-stem provenance is malformed");
+        }
+
+        manifest.stemProvenance = parsed;
     }
 
     for (const auto key : {"onsetAlgorithmVersion", "dynamicsEstimatorVersion"}) {

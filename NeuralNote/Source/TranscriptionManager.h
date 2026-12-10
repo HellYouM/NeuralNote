@@ -24,6 +24,20 @@ class NeuralNoteAudioProcessor;
 class NeuralNoteMainView;
 class NeuralNoteEditor;
 
+/**
+ * Pure start-eligibility guard. The stem workflow contributes only its current isBusy() result,
+ * so tests can exercise a fake active operation without entering the transcription engine.
+ */
+namespace TranscriptionStartGuard
+{
+inline bool canStart(bool inAudioLoaded, bool inJobActive, bool inRegionRetryActive,
+                     bool inResetEngineAfterRetry, bool inStemWorkflowBusy)
+{
+    return inAudioLoaded && !inJobActive && !inRegionRetryActive && !inResetEngineAfterRetry
+           && !inStemWorkflowBusy;
+}
+} // namespace TranscriptionStartGuard
+
 class TranscriptionManager : public Timer
 {
 public:

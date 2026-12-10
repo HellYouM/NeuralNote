@@ -11,6 +11,7 @@
 #include "NNFileUtils.h"
 #include "NnGlobalSettings.h"
 #include "NnLogger.h"
+#include "StemWorkflowController.h"
 #include "TranscriptionConstants.h"
 
 #include <algorithm>
@@ -451,6 +452,8 @@ bool TranscriptionManager::startRegionRetry(const RegionRetry::SourceInterval& i
     if (mProcessor->getState() != PopulatedAudioAndMidiRegions) {
         return fail("A finished transcription is required before retrying a passage.");
     }
+    if (mProcessor->getStemWorkflowController().isBusy())
+        return fail("Wait for the stem operation to finish before retrying a passage.");
 
     if (mJobActive.load()) {
         return fail("Wait for the current transcription to stop before retrying a passage.");
@@ -1519,8 +1522,9 @@ void TranscriptionManager::_startTranscription(std::optional<ModelSize> inModel,
 
     // The Transcribe button only hides on the next timer tick, so a second click can arrive while
     // the first job is already running. Everything below writes state that job owns.
-    if (mProcessor->getState() != AudioLoaded || mJobActive.load() || isRegionRetryActive()
-        || mResetEngineAfterRetry) {
+    if (!TranscriptionStartGuard::canStart(mProcessor->getState() == AudioLoaded, mJobActive.load(),
+                                           isRegionRetryActive(), mResetEngineAfterRetry,
+                                           mProcessor->getStemWorkflowController().isBusy())) {
         return;
     }
 
@@ -1574,7 +1578,8 @@ void TranscriptionManager::resumeTranscription()
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
 
     if (mProcessor->getState() != Paused || mJobActive.load() || mResumePoint.empty()
-        || !mTranscriptionModelSize.has_value() || isRegionRetryActive() || mResetEngineAfterRetry) {
+        || !mTranscriptionModelSize.has_value() || isRegionRetryActive() || mResetEngineAfterRetry
+        || mProcessor->getStemWorkflowController().isBusy()) {
         return;
     }
 

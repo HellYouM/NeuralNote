@@ -66,6 +66,14 @@ public:
      */
     bool addJob(BatchJob::Job inJob, std::string* outError);
 
+    /**
+     * Enqueues with an already-computed source fingerprint, so a caller that hashed the source off
+     * the message thread does not hash it again. The path, size and hash are checked; the file must
+     * still exist at the recorded size.
+     */
+    bool addJobWithFingerprint(BatchJob::Job inJob, BatchJob::SourceFingerprint inFingerprint,
+                               std::string* outError);
+
     /** Removes a job that is not active. @return false with a reason. */
     bool removeJob(const std::string& inJobId, std::string* outError);
 
@@ -127,6 +135,7 @@ private:
         bool cancelled = false;
     };
 
+    bool _addJob(BatchJob::Job inJob, BatchJob::SourceFingerprint inFingerprint, std::string* outError);
     void _startNextJob();
     void _advanceActive();
     void _exportActive();

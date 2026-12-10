@@ -9,6 +9,7 @@
 
 #include "InstrumentMenu.h"
 #include "BatchPanel.h"
+#include "StemSetPanel.h"
 #include "NnId.h"
 #include "PluginProcessor.h"
 #include "Sidebar.h"
@@ -61,6 +62,7 @@ private:
     NeuralNoteAudioProcessor& mProcessor;
 
     std::unique_ptr<BatchPanel> mBatchPanel;
+    std::unique_ptr<StemSetPanel> mStemSetPanel;
 
     State mPrevState = EmptyAudioAndMidiRegions;
 

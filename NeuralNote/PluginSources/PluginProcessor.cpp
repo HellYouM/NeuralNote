@@ -2,6 +2,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "InstrumentPresetState.h"
+#include "StemWorkflowController.h"
 
 NeuralNoteAudioProcessor::NeuralNoteAudioProcessor()
     : mAPVTS(*this, nullptr, NnId::ParametersId, ParameterHelpers::createParameterLayout())
@@ -276,6 +277,12 @@ BatchQueueController& NeuralNoteAudioProcessor::getBatchQueueController()
 {
     if (!mBatchQueue) mBatchQueue = std::make_unique<BatchQueueController>(*this);
     return *mBatchQueue;
+}
+
+StemWorkflowController& NeuralNoteAudioProcessor::getStemWorkflowController()
+{
+    if (!mStemWorkflow) mStemWorkflow = std::make_unique<StemWorkflowController>(*this);
+    return *mStemWorkflow;
 }
 
 #ifdef JUCE_STANDALONE_APPLICATION

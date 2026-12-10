@@ -3,6 +3,7 @@
 #include "BatchOutputs.h"
 #include "NnLogger.h"
 #include "PluginProcessor.h"
+#include "StemWorkflowController.h"
 #include <set>
 
 namespace { std::set<juce::String> ownedBatchQueues; }
@@ -107,7 +108,49 @@ bool BatchQueueController::addJob(BatchJob::Job inJob, std::string* outError)
         return fail("the source could not be fingerprinted: " + error);
     }
 
-    inJob.source = std::move(fingerprint);
+    return _addJob(std::move(inJob), std::move(fingerprint), outError);
+}
+
+bool BatchQueueController::addJobWithFingerprint(BatchJob::Job inJob,
+                                                 BatchJob::SourceFingerprint inFingerprint,
+                                                 std::string* outError)
+{
+    const auto fail = [outError](const std::string& inReason) {
+        if (outError != nullptr) {
+            *outError = inReason;
+        }
+
+        return false;
+    };
+
+    if (!mStoreReadable) return fail("Queue storage is unreadable; preserve it and choose a valid queue file.");
+    if (inJob.source.path.empty() || inFingerprint.path != inJob.source.path) {
+        return fail("the prepared source fingerprint does not match the job");
+    }
+
+    const juce::File source(juce::String(inJob.source.path));
+
+    if (!source.existsAsFile() || source.getSize() != inFingerprint.sizeBytes
+        || inFingerprint.contentHash.size() != 64) {
+        return fail("the prepared source changed before it could be queued");
+    }
+
+    return _addJob(std::move(inJob), std::move(inFingerprint), outError);
+}
+
+bool BatchQueueController::_addJob(BatchJob::Job inJob, BatchJob::SourceFingerprint inFingerprint,
+                                   std::string* outError)
+{
+    const auto fail = [outError](const std::string& inReason) {
+        if (outError != nullptr) {
+            *outError = inReason;
+        }
+
+        return false;
+    };
+
+    std::string error;
+    inJob.source = std::move(inFingerprint);
 
     if (!mAdapter.freezeInference(inJob.configuration, &error)) return fail(error);
     if (!inJob.configuration.valid(&error)) {
@@ -210,6 +253,12 @@ bool BatchQueueController::retry(const std::string& inJobId, std::string* outErr
 void BatchQueueController::startDispatch()
 {
     if (mDocument.dispatch == BatchQueueStore::Dispatch::Running) {
+        return;
+    }
+
+    if (mProcessor.getStemWorkflowController().isBusy()) {
+        mStorageError = "Wait for the running stem separation to finish before starting Batch.";
+        _notifyChanged();
         return;
     }
 
@@ -560,6 +609,7 @@ void BatchQueueController::_exportActive()
     manifest.sourceContentHash = job->source.contentHash;
     manifest.configurationFingerprint = job->configuration.fingerprint();
     manifest.configurationJson = juce::JSON::toString(BatchJob::toVar(job->configuration), false, 15).toStdString();
+    manifest.stemProvenance = job->stemProvenance;
     manifest.codeFingerprint = job->codeFingerprint;
     manifest.onsetAlgorithmVersion = TimingRefinement::CURRENT_ALGORITHM_VERSION;
     manifest.dynamicsEstimatorVersion = DynamicsEstimator::ESTIMATOR_VERSION;

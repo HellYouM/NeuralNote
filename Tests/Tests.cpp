@@ -32,6 +32,8 @@
 #include "RegionRetry.h"
 #include "RegionRetryController.h"
 #include "RegionRetryState.h"
+#include "StemSet.h"
+#include "GuitarSplit.h"
 #include "TimingRefinement.h"
 #include "TranscriptionResult.h"
 #include "NnId.h"
@@ -4793,10 +4795,372 @@ void testBatchOutputsValidateReserveAndManifest()
 
     dir.deleteRecursively();
 }
+
+StemSet::Manifest makeTestStemManifest()
+{
+    StemSet::Manifest manifest;
+    manifest.setId = "set-1700000000000-abc";
+    manifest.createdAtUnixMs = 1.7e12;
+    manifest.source.path = "/tmp/nn_stem_source.wav";
+    manifest.source.contentHash = std::string(64, 'a');
+    manifest.source.sizeBytes = 4096;
+    manifest.source.sampleRate = 44100.0;
+    manifest.source.channels = 2;
+    manifest.source.frames = 44100;
+    manifest.source.durationSeconds = 1.0;
+    manifest.model.name = "htdemucs_6s";
+    manifest.model.repo = "adefossez/HTDemucs-6s";
+    manifest.model.revision = "3c5ee475be622df764938de97e4281a7b07ffa58";
+    manifest.model.checkpoints.push_back({"htdemucs_6s.safetensors", std::string(64, 'b'), 54885744});
+    manifest.runtime.pythonVersion = "3.13.1";
+    manifest.runtime.demucsVersion = "4.1.0";
+    manifest.runtime.torchVersion = "2.14.1";
+    manifest.stems.push_back({"drums", "Drums", "drums.wav", std::string(64, 'c'), 88200, 44100.0, 2, 44100});
+    return manifest;
+}
+
+juce::File makeTestWav(const juce::File& inFile, double inSeconds, int inChannels)
+{
+    inFile.deleteFile();
+    juce::WavAudioFormat format;
+    std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream>(inFile);
+    auto writer = format.createWriterFor(stream,
+                                         juce::AudioFormatWriterOptions()
+                                             .withSampleRate(44100.0)
+                                             .withNumChannels(inChannels)
+                                             .withBitsPerSample(16));
+
+    if (writer == nullptr) {
+        return {};
+    }
+
+    const int frames = static_cast<int>(std::llround(44100.0 * inSeconds));
+    juce::AudioBuffer<float> buffer(inChannels, frames);
+    buffer.clear();
+    writer->writeFromAudioSampleBuffer(buffer, 0, frames);
+    writer.reset();
+    return inFile;
+}
+
+void testStemSetManifestRoundTripsAndRejectsBadRecords()
+{
+    const StemSet::Manifest manifest = makeTestStemManifest();
+    std::string error;
+    check(manifest.valid(&error), "a well-formed stem-set manifest validates: " + error);
+
+    const auto parsed = StemSet::manifestFromVar(StemSet::toVar(manifest), &error);
+    check(parsed.has_value(), "a serialized stem-set manifest parses back: " + error);
+
+    if (parsed.has_value()) {
+        check(parsed->setId == manifest.setId, "the set id round-trips");
+        check(parsed->model == manifest.model, "the model identity round-trips");
+        check(parsed->source == manifest.source, "the source identity round-trips");
+        check(parsed->stems.size() == 1 && parsed->stems[0] == manifest.stems[0], "the stem record round-trips");
+        check(parsed->reuseIdentity() == manifest.reuseIdentity(), "the reuse identity is stable");
+        check(parsed->findStem("drums") != nullptr && parsed->findStem("bass") == nullptr,
+              "a stem is found by id only");
+    }
+
+    const auto rejects = [](StemSet::Manifest inManifest, const std::string& inWhat) {
+        std::string reason;
+        check(!inManifest.valid(&reason) && !reason.empty(), inWhat);
+    };
+
+    StemSet::Manifest traversal = makeTestStemManifest();
+    traversal.stems[0].relativePath = "../escape.wav";
+    rejects(traversal, "a stem path with traversal is rejected");
+
+    StemSet::Manifest duplicate = makeTestStemManifest();
+    duplicate.stems.push_back(duplicate.stems[0]);
+    rejects(duplicate, "two stems with the same id and path are rejected");
+
+    StemSet::Manifest future = makeTestStemManifest();
+    future.schemaVersion = StemSet::CURRENT_SCHEMA_VERSION + 1;
+    rejects(future, "a future stem-set schema version is rejected");
+
+    StemSet::Manifest no_checkpoint = makeTestStemManifest();
+    no_checkpoint.model.checkpoints.clear();
+    rejects(no_checkpoint, "a model with no checkpoint is rejected");
+
+    check(StemSet::makeSetDirectoryName("My Song!", "set-1") == "My-Song-set-1",
+          "a directory name is derived safely from the recording");
+    check(!StemSet::makeSetDirectoryName("", "set-1").isEmpty(), "the directory name is never empty");
+}
+
+void testStemSetStoreAndStemValidation()
+{
+    const juce::File dir = makeBatchTempDir();
+    const juce::File set_dir = dir.getChildFile("recording-1234");
+    set_dir.createDirectory();
+
+    StemSet::Manifest manifest = makeTestStemManifest();
+    const juce::File drums = set_dir.getChildFile("drums.wav");
+    check(makeTestWav(drums, 1.0, 2).existsAsFile(), "a synthetic stereo stem is written");
+
+    double sample_rate = 0.0;
+    int channels = 0;
+    std::int64_t frames = 0;
+    std::string error;
+    check(StemSet::probeWav(drums, sample_rate, channels, frames, &error),
+          "the synthetic stem has a readable WAV header: " + error);
+    manifest.stems[0].sizeBytes = drums.getSize();
+    manifest.stems[0].contentHash = StemSet::digestFile(drums, &error);
+    manifest.stems[0].sampleRate = sample_rate;
+    manifest.stems[0].channels = channels;
+    manifest.stems[0].frames = frames;
+
+    manifest.stems.push_back(
+        {"bass", "Bass", "bass.wav", std::string(64, 'd'), 88200, 44100.0, 2, 44100});
+    check(manifest.valid(&error), "the manifest with a real stem validates: " + error);
+    check(StemSet::writeManifest(StemSet::manifestFileFor(set_dir), manifest, &error),
+          "the manifest writes atomically: " + error);
+
+    const auto read = StemSet::readManifest(StemSet::manifestFileFor(set_dir), &error);
+    check(read.has_value(), "the written manifest reads back: " + error);
+
+    const auto statuses = StemSet::validateStemFiles(set_dir, manifest, true);
+    check(statuses.size() == 2, "every stem gets a status");
+    check(!statuses.empty() && statuses[0].valid && statuses[0].present, "the intact stem is valid");
+    check(statuses.size() > 1 && !statuses[1].valid && !statuses[1].present && statuses[1].error == "missing",
+          "a missing stem is reported, not treated as usable");
+
+    const juce::File staging = dir.getChildFile(".recording-1234.staging");
+    staging.createDirectory();
+    check(StemSet::readManifest(StemSet::manifestFileFor(staging), &error) == std::nullopt,
+          "an unpublished staging directory cannot be opened as a set");
+    check(StemSet::writeManifest(StemSet::manifestFileFor(staging), manifest, &error),
+          "a staging manifest can be written");
+    const auto sets = StemSet::findSetDirectories(dir);
+    check(sets.size() == 1 && sets[0] == set_dir, "set discovery ignores hidden staging directories");
+
+    drums.replaceWithText("not audio");
+    const auto damaged = StemSet::validateStemFiles(set_dir, manifest, true);
+    check(!damaged.empty() && !damaged[0].valid, "a damaged stem is reported invalid");
+
+    dir.deleteRecursively();
+}
+
+void testStemProvenanceRoundTripsAndIsOptional()
+{
+    BatchJob::Job job = makeTestBatchJob("stem-job");
+    job.stemProvenance = BatchJob::StemProvenance {
+        .setId = "set-1700000000000-abc",
+        .stemId = "vocals",
+        .originalSourceHash = std::string(64, 'a'),
+        .stemContentHash = std::string(64, 'b'),
+        .sourceOffsetSeconds = 0.0,
+    };
+
+    std::string error;
+    check(job.valid(&error), "a job with saved-stem provenance validates: " + error);
+
+    const auto parsed = BatchJob::parse(BatchJob::serialize(job), &error);
+    check(parsed.has_value() && parsed->stemProvenance == job.stemProvenance,
+          "the saved-stem provenance round-trips with the job");
+
+    BatchJob::Job bad_set = job;
+    bad_set.stemProvenance->setId = "../escape";
+    check(!bad_set.valid(&error), "a traversal set id is rejected");
+
+    BatchJob::Job bad_offset = job;
+    bad_offset.stemProvenance->sourceOffsetSeconds = -1.0;
+    check(!bad_offset.valid(&error), "a negative source offset is rejected");
+
+    BatchJob::Job plain = makeTestBatchJob("plain-job");
+    check(!plain.stemProvenance.has_value(), "an ordinary job carries no saved-stem provenance");
+    const auto plain_parsed = BatchJob::parse(BatchJob::serialize(plain), &error);
+    check(plain_parsed.has_value() && !plain_parsed->stemProvenance.has_value(),
+          "an ordinary job round-trips without provenance");
+
+    BatchOutputs::Manifest manifest;
+    manifest.jobId = "stem-job";
+    manifest.attemptId = "stem-job-1";
+    manifest.sourcePath = "/tmp/stems/vocals.wav";
+    manifest.sourceContentHash = std::string(64, 'a');
+    manifest.configurationFingerprint = std::string(64, 'b');
+    manifest.configurationJson = "{}";
+    manifest.codeFingerprint = std::string(64, 'c');
+    manifest.baseMidiName = "vocals";
+    manifest.baseMidiDigest = std::string(64, 'd');
+    manifest.baseMidiBytes = 128;
+    manifest.stateName = "vocals-state";
+    manifest.stateDigest = std::string(64, 'e');
+    manifest.createdAtUnixMs = 1.0;
+    manifest.stemProvenance = job.stemProvenance;
+
+    check(manifest.valid(&error), "a completion manifest with provenance validates: " + error);
+    const auto manifest_parsed = BatchOutputs::manifestFromVar(BatchOutputs::toVar(manifest), &error);
+    check(manifest_parsed.has_value() && manifest_parsed->stemProvenance == manifest.stemProvenance,
+          "the completion manifest's provenance round-trips");
+}
 } // namespace
+
+void testStereoGuitarSplitPreservesPartsAndMixture()
+{
+    const auto directory = makeBatchTempDir();
+    const auto cleanup = juce::ScopeGuard([&] { directory.deleteRecursively(); });
+    constexpr double rate = 16000.0;
+    constexpr int frames = 16137; // Deliberately not a multiple of the FFT hop.
+    const auto write = [&](const char* name, bool centered, float amplitude) {
+        const auto file = directory.getChildFile(name);
+        juce::WavAudioFormat format;
+        std::unique_ptr<juce::OutputStream> stream = file.createOutputStream();
+        auto writer = format.createWriterFor(stream,
+            juce::AudioFormatWriterOptions().withSampleRate(rate).withNumChannels(2).withBitsPerSample(24));
+        juce::AudioBuffer<float> audio(2, frames);
+        audio.clear();
+        for (int i = 1600; i < frames; ++i) {
+            const double lowFrequency = !centered && i >= 10000 ? 329.0 : 277.0;
+            const double highFrequency = !centered && i >= 10000 ? 554.0 : 659.0;
+            const float low = static_cast<float>(std::sin(juce::MathConstants<double>::twoPi * lowFrequency * i / rate));
+            const float high = static_cast<float>(std::sin(juce::MathConstants<double>::twoPi * highFrequency * i / rate));
+            audio.setSample(0, i, amplitude * (centered ? low : low + 0.08f * high));
+            audio.setSample(1, i, amplitude * (centered ? low : 0.08f * low + high));
+        }
+        check(writer && writer->writeFromAudioSampleBuffer(audio, 0, frames), "write synthetic stereo guitars");
+        writer.reset();
+        return file;
+    };
+    const auto read = [&](const juce::File& file) {
+        juce::WavAudioFormat format;
+        auto input = file.createInputStream();
+        std::unique_ptr<juce::AudioFormatReader> reader(format.createReaderFor(input.release(), true));
+        check(reader && reader->numChannels == 2 && reader->lengthInSamples == frames && reader->sampleRate == rate,
+              "derived stereo WAV keeps source frames, channels and rate");
+        juce::AudioBuffer<float> audio(2, frames);
+        audio.clear();
+        if (reader) check(reader->read(&audio, 0, frames, 0, true, true), "read derived guitar WAV");
+        return audio;
+    };
+    const auto guitar = write("guitar.wav", false, 0.3f);
+    const auto other = write("other.wav", true, 0.0f);
+    const auto piano = write("piano.wav", true, 0.0f);
+    const auto vocals = write("vocals.wav", true, 0.0f);
+    const std::vector<juce::File> sources {guitar, other, piano, vocals};
+    std::string error;
+    const auto beforeHash = StemSet::digestFile(guitar, &error);
+    const auto out = directory.getChildFile("panned"); out.createDirectory();
+    const auto result = GuitarSplit::createEstimates(sources, out);
+    check(result.succeeded, "panned synthetic guitar split succeeds: " + result.error);
+    if (!result.succeeded) return;
+    const auto one = read(out.getChildFile("guitar_1.wav"));
+    const auto two = read(out.getChildFile("guitar_2.wav"));
+    const auto original = read(guitar);
+    float maxError = 0.0f;
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < frames; ++i)
+            maxError = std::max(maxError, std::abs(one.getSample(ch, i) + two.getSample(ch, i)
+                                                  - original.getSample(ch, i) * static_cast<float>(result.commonGain)));
+    check(maxError < 1.0e-6f, "both estimates reconstruct the combined audio at their common gain");
+    check(one.getMagnitude(0, 0, 1600) < 1.0e-7f && two.getMagnitude(0, 0, 1600) < 1.0e-7f,
+          "initial silence is preserved rather than trimming or creating an early note");
+    const auto component = [&](const juce::AudioBuffer<float>& audio, double frequency, int begin = 5000, int end = 9000) {
+        double real = 0.0, imaginary = 0.0;
+        for (int i = begin; i < end; ++i) {
+            const double phase = juce::MathConstants<double>::twoPi * frequency * i / rate;
+            const double sample = audio.getSample(0, i) + audio.getSample(1, i);
+            real += sample * std::cos(phase); imaginary += sample * std::sin(phase);
+        }
+        return std::hypot(real, imaginary);
+    };
+    check(component(one, 277) > 4 * component(one, 659), "left estimate favors the left-panned performance");
+    check(component(two, 659) > 4 * component(two, 277), "right estimate favors the right-panned performance");
+    check(component(one, 329, 12000, 15500) > 4 * component(one, 554, 12000, 15500)
+          && component(two, 554, 12000, 15500) > 4 * component(two, 329, 12000, 15500),
+          "both changing parts retain their stereo source assignment across the passage");
+    check(!GuitarSplit::createEstimates(sources, out).succeeded, "existing guitar estimates are never overwritten");
+    check(beforeHash == StemSet::digestFile(guitar, &error), "native stem audio remains unchanged");
+
+    const auto centered = write("centered.wav", true, 0.75f);
+    const auto centeredOut = directory.getChildFile("centered"); centeredOut.createDirectory();
+    const auto shared = GuitarSplit::createEstimates({centered, centered, centered, centered}, centeredOut);
+    check(shared.succeeded && shared.commonGain > 0.0 && shared.commonGain < 1.0,
+          "shared material uses a common anti-clipping gain");
+    if (shared.succeeded) {
+        const auto left = read(centeredOut.getChildFile("guitar_1.wav"));
+        const auto right = read(centeredOut.getChildFile("guitar_2.wav"));
+        check(left.getMagnitude(0, frames) > 0.9f && right.getMagnitude(0, frames) > 0.9f,
+              "centered/unison material remains in both source estimates");
+        float difference = 0;
+        for (int i = 0; i < frames; ++i) difference = std::max(difference, std::abs(left.getSample(0, i) - right.getSample(0, i)));
+        check(difference < 1.0e-6f, "centered material is shared equally without asymmetric clipping");
+        check(left.getMagnitude(0, frames) < 1.0f && right.getMagnitude(0, frames) < 1.0f, "derived parts do not clip");
+    }
+    const auto cancelOut = directory.getChildFile("cancelled"); cancelOut.createDirectory();
+    int calls = 0;
+    check(!GuitarSplit::createEstimates(sources, cancelOut, [&] { return ++calls > 4; }).succeeded,
+          "cancellation interrupts guitar splitting");
+    check(cancelOut.getNumberOfChildFiles(juce::File::findFiles) == 0,
+          "cancellation removes unpublished estimates and the temporary spool");
+    const auto mono = makeTestWav(directory.getChildFile("mono.wav"), 1.0, 1);
+    check(!GuitarSplit::createEstimates({mono, other, piano, vocals}, cancelOut).succeeded,
+          "mono input is not presented as stereo guitar separation");
+}
+
+void testTwoGuitarStemSetRoundTripsAndReusesNativeAudio()
+{
+    auto manifest = makeTestStemManifest();
+    manifest.schemaVersion = 1;
+    auto old = StemSet::toVar(manifest);
+    old.getDynamicObject()->removeProperty("guitarSplitGain");
+    old["settings"].getDynamicObject()->removeProperty("guitarSplitMode");
+    std::string error;
+    const auto legacy = StemSet::manifestFromVar(old, &error);
+    check(legacy && legacy->settings.guitarSplitMode == "none", "old six-stem manifests load with splitting disabled");
+    const auto directory = makeBatchTempDir();
+    const auto cleanup = juce::ScopeGuard([&] { directory.deleteRecursively(); });
+    manifest.stems.clear();
+    for (const auto* id : {"drums", "bass", "other", "vocals", "guitar", "piano"}) {
+        const auto file = makeTestWav(directory.getChildFile(juce::String(id) + ".wav"), 1.0, 2);
+        StemSet::Stem stem;
+        stem.id = id; stem.displayName = id; stem.relativePath = file.getFileName().toStdString();
+        stem.sizeBytes = file.getSize(); stem.sampleRate = 44100; stem.channels = 2; stem.frames = 44100;
+        stem.contentHash = StemSet::digestFile(file, &error); manifest.stems.push_back(stem);
+    }
+    const auto identity = manifest.reuseIdentity();
+    check(StemSet::addGuitarEstimates(directory, manifest, {}, &error), "saved native stems can produce guitar estimates without Python: " + error);
+    check(manifest.stems.size() == 8 && identity != manifest.reuseIdentity(), "derived sets retain six native stems and get a distinct recipe identity");
+    check(StemSet::writeManifest(StemSet::manifestFileFor(directory), manifest, &error), "derived manifest writes");
+    const auto restored = StemSet::readManifest(StemSet::manifestFileFor(directory), &error);
+    check(restored && restored->settings.guitarSplitMode == GuitarSplit::ALGORITHM
+          && restored->guitarSplitGain == manifest.guitarSplitGain, "guitar method and common gain persist");
+    std::vector<std::string> selected;
+    for (const auto& stem : manifest.stems) if (StemSet::selectByDefault(manifest, stem)) selected.push_back(stem.id);
+    check(selected == std::vector<std::string>({"drums", "bass", "guitar_1", "guitar_2"}),
+          "default queue selects two guitars/bass/drums instead of also adding the combined guitar");
+    const auto statuses = StemSet::validateStemFiles(directory, manifest, true);
+    check(statuses.size() == 8 && std::all_of(statuses.begin(), statuses.end(), [](const auto& s) { return s.valid; }),
+          "all eight saved audio sources remain aligned and hash-valid");
+    auto bad = StemSet::toVar(manifest);
+    bad["settings"].getDynamicObject()->setProperty("guitarSplitFftSize", 512);
+    check(!StemSet::manifestFromVar(bad, &error), "unsupported recipe parameters are rejected");
+}
 
 int main(int argc, char** argv)
 {
+    // Bounded DSP verification on already-separated audio. This path never loads a model.
+    if (argc == 4 && juce::String(argv[1]) == "--verify-guitar-split") {
+        const juce::File input(argv[2]), output(argv[3]);
+        if (output.exists() || output.createDirectory().failed()) {
+            std::cerr << "Choose a new output directory; existing files will not be overwritten.\n";
+            return 1;
+        }
+        std::vector<juce::File> sources;
+        for (const auto* id : {"guitar", "other", "piano", "vocals"})
+            sources.push_back(input.getChildFile(juce::String(id) + ".wav"));
+        const auto result = GuitarSplit::createEstimates(sources, output);
+        if (!result.succeeded) { std::cerr << result.error << std::endl; return 1; }
+        auto* record = new juce::DynamicObject();
+        record->setProperty("algorithm", GuitarSplit::ALGORITHM);
+        record->setProperty("fftSize", GuitarSplit::FFT_SIZE);
+        record->setProperty("hopSize", GuitarSplit::HOP_SIZE);
+        record->setProperty("maskPower", GuitarSplit::MASK_POWER);
+        record->setProperty("commonGain", result.commonGain);
+        const auto json = juce::JSON::toString(juce::var(record), false, 15);
+        output.getChildFile("verification-recipe.json").replaceWithText(json);
+        std::cout << json << std::endl;
+        return 0;
+    }
     if (argc >= 2 && juce::String(argv[1]) == "--hold-profile-lock") {
         juce::StringArray args;
         for (int index = 2; index < argc; ++index) {
@@ -4936,6 +5300,11 @@ int main(int argc, char** argv)
     testBatchQueueStoreSaveLoadAndRecovery();
     testBatchQueueStoreLockIsExclusive();
     testBatchOutputsValidateReserveAndManifest();
+    testStemSetManifestRoundTripsAndRejectsBadRecords();
+    testStemSetStoreAndStemValidation();
+    testStemProvenanceRoundTripsAndIsOptional();
+    testStereoGuitarSplitPreservesPartsAndMixture();
+    testTwoGuitarStemSetRoundTripsAndReusesNativeAudio();
 
     if (gFailures > 0) {
         std::printf("%d check(s) failed\n", gFailures);
