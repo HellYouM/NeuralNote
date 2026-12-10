@@ -116,6 +116,7 @@ void Sidebar::updateEnablements()
     // The selection only takes effect when a run starts -- the library treats it as a decoder
     // constraint rather than a filter -- so the button goes away once there are notes.
     mAddButton.setVisible(!mProcessor.hasTranscription());
+    mAddButton.setEnabled(mProcessor.getInstrumentEditPermissions().selectionEditable);
     repaint(mHeaderBounds);
 
     for (const auto& strip: mStripList.strips) {
