@@ -3,6 +3,32 @@
 NeuralNote is the audio plugin that brings **state-of-the-art audio-to-MIDI transcription** into your favorite Digital
 Audio Workstation. See the [website](https://neuralnote.co/).
 
+## What's different in this fork
+
+*This README and the workflow described below were modified by HellYouM for this NeuralNote fork.*
+
+The goal is to turn a full mix or an individual instrument recording into aligned MIDI
+tracks for editing and playback in REAPER. The fork uses upstream MuScriptor and focuses
+on making transcription results easier to inspect, correct, and reuse.
+
+| Change | Why it matters |
+| --- | --- |
+| Instrument presets, saved profiles, and MIDI comparison tools | Reuse instrument selections across takes and inspect how different settings affect the exported notes. |
+| Selected-passage retries scoped by instrument | Retry a difficult passage for selected instruments while protecting the rest of the accepted arrangement. Review the candidate before accepting it and undo the last accepted correction if needed. |
+| Optional timing and dynamics refinement | Refine note onsets or estimate velocities in a reviewable step. These corrections are opt-in. |
+| Sequential batch processing and reusable Demucs stems | Resume queued work and transcribe a saved stem again with different settings without rerunning separation. Each stem can produce its own MIDI output on a shared timeline. |
+| Standalone MCP bridge | Inspect app status, configure instruments, and review retry candidates through a compatible MCP client. |
+
+The **stereo guitar estimates are experimental**. They use stereo position to derive
+two estimates from saved Demucs stems. Overlapping parts can leak into both outputs,
+and the method cannot reliably distinguish two performers who occupy the same stereo
+position. Fixture tests cover timing and export behavior. Real-recording listening and
+REAPER playback validation remain open.
+
+See the [MIDI comparison tools](Tools/README.md), [MCP guide](Tools/mcp_bridge/README.md),
+[timing refinement notes](docs/timing-refinement-crop-origin-fix.md), and
+[stereo guitar setup and limits](docs/two-guitar-implementation.md).
+
 > [!NOTE]
 > 🎉 **NeuralNote v2 is out!** Download it from the [website](https://neuralnote.co/#download) or the [releases page](https://github.com/DamRsn/NeuralNote/releases).
 >
