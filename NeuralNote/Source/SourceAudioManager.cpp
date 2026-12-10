@@ -136,6 +136,8 @@ void SourceAudioManager::startRecording()
         return;
     }
 
+    mSourceGeneration.fetch_add(1);
+
     // Prepare files to be written
     bool dir_ready = NNFileUtils::ensureDirectoryExists(mRecordingsDir);
     jassertquiet(dir_ready);
@@ -325,6 +327,8 @@ bool SourceAudioManager::onFileDrop(const File& inFile)
         mNumSamplesAcquired = static_cast<unsigned long long>(mSourceAudio.getNumSamples());
         mDuration = static_cast<double>(mNumSamplesAcquiredDown) / TRANSCRIPTION_SAMPLE_RATE;
 
+        mSourceGeneration.fetch_add(1);
+
         mDroppedFilename = inFile.getFileNameWithoutExtension();
         mSourceFile = inFile;
 
@@ -351,6 +355,8 @@ bool SourceAudioManager::onFileDrop(const File& inFile)
 
 void SourceAudioManager::clear()
 {
+    mSourceGeneration.fetch_add(1);
+
     if (mIsRecording) {
         stopRecording();
     }
@@ -408,6 +414,20 @@ AudioBuffer<float>& SourceAudioManager::getDownsampledSourceAudioForTranscriptio
     jassert(mDownsampledSourceAudio.getNumChannels() <= 1);
 
     return mDownsampledSourceAudio;
+}
+
+AudioBuffer<float> SourceAudioManager::createDownsampledCrop(int inFirstSample, int inNumSamples) const
+{
+    const int total = mDownsampledSourceAudio.getNumSamples();
+
+    if (inFirstSample < 0 || inNumSamples <= 0 || inFirstSample > total - inNumSamples
+        || mDownsampledSourceAudio.getNumChannels() < 1) {
+        return {};
+    }
+
+    AudioBuffer<float> crop(1, inNumSamples);
+    crop.copyFrom(0, 0, mDownsampledSourceAudio, 0, inFirstSample, inNumSamples);
+    return crop;
 }
 
 AudioBuffer<float>& SourceAudioManager::getSourceAudioForPlayback()

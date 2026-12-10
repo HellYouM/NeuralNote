@@ -13,6 +13,7 @@
 #include "NnFlatButton.h"
 #include "NnToolbar.h"
 #include "PluginProcessor.h"
+#include "RegionRetryPanel.h"
 #include "StatusBar.h"
 #include "TimelineGutter.h"
 
@@ -98,6 +99,10 @@ private:
 
     // Same parent and the same place as the transcribe button, which it stands in for.
     ModelDownloadPanel mModelDownloadPanel;
+
+    // The passage-retry strip, between the toolbar and the timeline. Only visible once there is a
+    // finished transcription to retry a part of.
+    RegionRetryPanel mRetryPanel;
 
     // Whether the top bar's model button asked for the panel, as opposed to its being required.
     bool mModelPanelOpen = false;

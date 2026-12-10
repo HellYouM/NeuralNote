@@ -191,6 +191,11 @@ PianoRoll* CombinedAudioMidiRegion::getPianoRoll()
     return &mPianoRoll;
 }
 
+TimeRuler& CombinedAudioMidiRegion::getTimeRuler()
+{
+    return mTimeRuler;
+}
+
 void CombinedAudioMidiRegion::_onVBlankCallback()
 {
     if (mShouldCenterView && mProcessor->canPlay() && mProcessor->getPlayer()->isPlaying()) {

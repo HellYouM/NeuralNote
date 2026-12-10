@@ -14,6 +14,7 @@ file(GLOB SOURCES_APP
         ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source/InstrumentInfo.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source/InstrumentSelection.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source/InstrumentPresetState.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source/RegionRetryController.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../NeuralNote/Source/MidiFile/MidiFileWriter.cpp)
 
 target_sources(${PROJECT_NAME} PRIVATE Tests.cpp ${SOURCES_TESTS} ${HEADERS_TESTS} ${SOURCES_APP})

@@ -29,7 +29,19 @@ public:
 
     void setZoomLevel(double inZoomLevel);
 
+    /** Called with the dragged source-time range, ordered, while the user drags on the ruler. */
+    std::function<void(double, double)> onSelectionChanged;
+
+    /** The range to shade, if any, in source seconds. */
+    std::function<std::optional<std::pair<double, double>>()> getSelection;
+
+    void mouseDown(const juce::MouseEvent& inEvent) override;
+    void mouseDrag(const juce::MouseEvent& inEvent) override;
+    void mouseUp(const juce::MouseEvent& inEvent) override;
+
 private:
+    double _timeAtX(int inX) const;
+    void _publishSelection(int inX);
     /** @return The tick spacing in seconds that keeps labels at least MIN_LABEL_GAP apart. */
     double _chooseDivision() const;
 
@@ -39,6 +51,9 @@ private:
 
     double mBaseNumPixelsPerSecond;
     double mZoomLevel = 1.0;
+
+    bool mDragging = false;
+    double mAnchorTime = 0.0;
 
     static constexpr int MIN_LABEL_GAP = 56;
 

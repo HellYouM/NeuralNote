@@ -12,6 +12,8 @@
 #include "NnLogger.h"
 #include "TranscriptionConstants.h"
 
+#include <algorithm>
+
 namespace
 {
 // The layout of the saved TRANSCRIPTION tree and its notes.
@@ -19,6 +21,18 @@ constexpr int TRANSCRIPTION_FORMAT_VERSION = 1;
 
 // The layout of the saved PARTIAL_TRANSCRIPTION tree.
 constexpr int PARTIAL_TRANSCRIPTION_FORMAT_VERSION = 1;
+
+// The optional REGION_RETRY child of TRANSCRIPTION. Working notes stay in the legacy NOTES field.
+constexpr int REGION_RETRY_FORMAT_VERSION = 1;
+
+std::string deviceLabel(const ComputeDeviceChoice& inDevice)
+{
+    if (inDevice.isAuto()) {
+        return "auto";
+    }
+
+    return inDevice.name + " #" + std::to_string(inDevice.ordinal);
+}
 
 // Note times are saved to the microsecond. JUCE trims the trailing zeros, so a time on the model's
 // 10 ms grid is written as e.g. "0.33".
@@ -117,6 +131,10 @@ TranscriptionManager::~TranscriptionManager()
 {
     stopTimer();
 
+    // The retry controller owns the engine while its worker runs, and is declared after it, so it
+    // is destroyed before the engine. Ask it to stop here; its destructor reaps the worker.
+    mRetryController.cancel();
+
     // ~ThreadPool waits 5 s and then kills the thread by force. Cancel and wait here instead, long
     // enough for GPU backend initialisation, which cannot be interrupted and took about 20 s on
     // the first run after a new build.
@@ -129,6 +147,31 @@ TranscriptionManager::~TranscriptionManager()
 void TranscriptionManager::timerCallback()
 {
     _catchUpSynthInstrumentsOnceFontReady();
+
+    // The retry worker publishes only through the controller, and validation of what it produced
+    // belongs here: it reads the accepted notes, the state tree and the audio duration.
+    mRetryController.poll();
+
+    if (mRetryController.isReviewing()) {
+        if (!mRetryCompositionReady) {
+            _validateReviewedRetryCandidate();
+        }
+    } else if (mRetryCompositionReady) {
+        // The candidate was rejected, cancelled or failed after review started.
+        mRetryCompositionReady = false;
+        mRetryComposition = {};
+        _stopRetryPreview(true);
+    }
+
+    mRetryPending.store(mRetryController.isRunning() || mRetryController.isReviewing()
+                        || mRetryController.isWorkerActive());
+
+    if (mResetEngineAfterRetry && !mRetryController.isWorkerActive()) {
+        // clear() cancelled a retry but could not reset the engine while its worker could still be
+        // inside transcribeToMIDI. The worker has now been reaped by poll().
+        mMuscriptorEngine.reset();
+        mResetEngineAfterRetry = false;
+    }
 
     if (mJobFinished.exchange(false)) {
         _handleFinishedJob();
@@ -189,6 +232,13 @@ void TranscriptionManager::_handleFinishedJob()
         mFinalizedThrough = mProcessor->getSourceAudioManager()->getAudioSampleDuration();
         mResumePoint.clear();
         mResumeProgress = 0.0f;
+
+        // A full run replaces the notes the retry history described; its undo level would restore
+        // notes from a transcription that no longer exists.
+        mRetryHistory.reset(mRawNotes);
+        mLastRetryProvenance.reset();
+        mRetryPending.store(false);
+
         _updateSavedTranscription();
         _updatePostProcessing();
         mProcessor->setStateToPopulatedAudioAndMidiRegions();
@@ -283,11 +333,533 @@ void TranscriptionManager::refreshPostProcessing()
         return;
     }
 
+    // A reviewed candidate was composed with the range and instrument selection of its run. Changing
+    // either would make what is on screen no longer what accepting would commit, so drop it now
+    // rather than at the accept-time guard.
+    if (mRetryController.isReviewing()) {
+        std::string stale_error;
+
+        if (!_retryRequestStillCurrent(stale_error)) {
+            mRetryController.fail(stale_error);
+            mRetryComposition = {};
+            mRetryCompositionReady = false;
+            _stopRetryPreview(true);
+            mRetryPending.store(false);
+        }
+    }
+
     _updatePostProcessing();
     _repaintPianoRoll();
 }
 
+bool TranscriptionManager::isRegionRetryActive() const
+{
+    return mRetryController.isRunning() || mRetryController.isReviewing() || mRetryController.isWorkerActive();
+}
+
+bool TranscriptionManager::canUndoRegionRetry() const
+{
+    return mProcessor->getState() == PopulatedAudioAndMidiRegions && mRetryHistory.canUndo()
+           && !isRegionRetryActive();
+}
+
+bool TranscriptionManager::isRegionRetryPreviewCandidate() const
+{
+    return mRegionRetryPreviewCandidate;
+}
+
+RegionRetryController& TranscriptionManager::getRegionRetryController()
+{
+    return mRetryController;
+}
+
+const RegionRetryController& TranscriptionManager::getRegionRetryController() const
+{
+    return mRetryController;
+}
+
+const RegionRetry::Composition& TranscriptionManager::getRegionRetryComposition() const
+{
+    return mRetryComposition;
+}
+
+bool TranscriptionManager::startRegionRetry(const RegionRetry::SourceInterval& inSelection,
+                                            double inContextSeconds,
+                                            std::string* outError)
+{
+    return startRegionRetry(inSelection,
+                            inContextSeconds,
+                            InstrumentSelection::get(mProcessor->getValueTree()),
+                            outError);
+}
+
+bool TranscriptionManager::startRegionRetry(const RegionRetry::SourceInterval& inSelection,
+                                            double inContextSeconds,
+                                            const std::vector<msl::InstrumentGroup>& inGroups,
+                                            std::string* outError)
+{
+    jassert(MessageManager::getInstance()->isThisTheMessageThread());
+
+    if (outError) {
+        outError->clear();
+    }
+
+    const auto fail = [outError](const std::string& inMessage) {
+        if (outError) {
+            *outError = inMessage;
+        }
+        return false;
+    };
+
+    if (mProcessor->getState() != PopulatedAudioAndMidiRegions) {
+        return fail("A finished transcription is required before retrying a passage.");
+    }
+
+    if (mJobActive.load()) {
+        return fail("Wait for the current transcription to stop before retrying a passage.");
+    }
+
+    if (mResetEngineAfterRetry) {
+        return fail("The previous retry is still stopping.");
+    }
+
+    if (!mTranscriptionModelSize.has_value()) {
+        return fail("This transcription has no model recorded.");
+    }
+
+    if (mRetryController.isRunning() || mRetryController.isReviewing()) {
+        return fail("A retry is already in progress.");
+    }
+
+    if (mRetryController.isWorkerActive()) {
+        return fail("The previous retry is still stopping.");
+    }
+
+    if (!NNFileUtils::isModelInstalled(*mTranscriptionModelSize)) {
+        return fail("The model that produced this transcription is no longer installed.");
+    }
+
+    auto* source = mProcessor->getSourceAudioManager();
+    const double duration = source->getAudioSampleDuration();
+    const RegionRetry::CropPlan crop =
+        RegionRetry::planCrop(inSelection, inContextSeconds, TRANSCRIPTION_SAMPLE_RATE, source->getNumSamplesDownAcquired());
+
+    if (!crop.valid) {
+        return fail(crop.error);
+    }
+
+    if (crop.effectiveContext.end > duration + 1e-9) {
+        return fail("The retry range extends past the end of the audio.");
+    }
+
+    auto crop_audio =
+        std::make_shared<AudioBuffer<float>>(source->createDownsampledCrop(crop.firstSample, crop.numSamples));
+
+    if (crop_audio->getNumSamples() != crop.numSamples) {
+        return fail("The selected audio could not be copied for the retry.");
+    }
+
+    const InstrumentPresetSettings::Settings settings =
+        InstrumentPresetState::getSettings(mProcessor->getValueTree());
+    std::vector<msl::InstrumentGroup> groups = inGroups;
+    std::sort(groups.begin(), groups.end());
+    groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
+    const std::string profile_label =
+        settings.profileLabel.empty() ? settings.presetId : settings.profileLabel;
+    const ModelSize model_size = *mTranscriptionModelSize;
+    const ComputeDeviceChoice device = NnGlobalSettings::getComputeDevice();
+
+    mRetryModelSize = model_size;
+    mRetryDeviceLabel = deviceLabel(device);
+    mRetryComposition = {};
+    mRetryCompositionReady = false;
+
+    // The engine is idle: startTranscription and _launchJob both refuse while a retry is active.
+    mMuscriptorEngine.reset();
+
+    mRetryController.setRunner(
+        [this, crop_audio, model_size, device](const RegionRetry::CropPlan&,
+                                               const InstrumentPresetSettings::Settings&,
+                                               const std::vector<msl::InstrumentGroup>& inJobGroups,
+                                               const std::atomic<bool>& inCancel,
+                                               std::vector<NoteEvent>& outNotes,
+                                               std::string& outRunError) {
+            using RunStatus = RegionRetryController::RunStatus;
+
+            if (inCancel.load()) {
+                return RunStatus::Cancelled;
+            }
+
+            const auto outcome = mMuscriptorEngine.transcribeToMIDI(model_size,
+                                                                    device,
+                                                                    crop_audio->getReadPointer(0),
+                                                                    crop_audio->getNumSamples(),
+                                                                    inJobGroups,
+                                                                    "",
+                                                                    0.0f);
+
+            if (inCancel.load() || outcome == MuscriptorEngine::Outcome::Cancelled) {
+                return RunStatus::Cancelled;
+            }
+
+            if (outcome != MuscriptorEngine::Outcome::Success) {
+                outRunError = mMuscriptorEngine.getLastErrorMessage();
+
+                if (outRunError.empty()) {
+                    outRunError = "The model could not run on the selected passage.";
+                }
+
+                return RunStatus::Failed;
+            }
+
+            outNotes = mMuscriptorEngine.takeFinalNotes();
+            return RunStatus::Succeeded;
+        });
+
+    mRetryController.setCanceller([this] { mMuscriptorEngine.cancel(); });
+    mRetryController.setProgressProvider(
+        [this] { return static_cast<double>(mMuscriptorEngine.getProgress().fraction); });
+
+    std::string start_error;
+
+    if (!mRetryController.start(crop,
+                                settings,
+                                groups,
+                                profile_label,
+                                mRetryHistory.getRevision(),
+                                source->getSourceGeneration(),
+                                &start_error)) {
+        return fail(start_error);
+    }
+
+    mRetryPending.store(true);
+
+    // Refresh the saved snapshot with the pending flag, so a host save during the run records that
+    // the candidate was transient even when no retry had been accepted before.
+    _updateSavedTranscription();
+
+    NnLogger::write(NnLogger::Level::Info,
+                    "TranscriptionManager: retry started: [" + String(crop.selection.start, 3) + ", "
+                        + String(crop.selection.end, 3) + "] s, context " + String(crop.effectiveContext.start, 3)
+                        + ".." + String(crop.effectiveContext.end, 3) + " s, " + String(crop.numSamples)
+                        + " samples, " + (groups.empty() ? String("all") : String(groups.size()))
+                        + " instruments");
+
+    return true;
+}
+
+void TranscriptionManager::cancelRegionRetry()
+{
+    jassert(MessageManager::getInstance()->isThisTheMessageThread());
+
+    if (!isRegionRetryActive()) {
+        return;
+    }
+
+    mRetryController.cancel();
+    mRetryComposition = {};
+    mRetryCompositionReady = false;
+    _stopRetryPreview(true);
+    mRetryPending.store(mRetryController.isWorkerActive());
+}
+
+void TranscriptionManager::rejectRegionRetry()
+{
+    jassert(MessageManager::getInstance()->isThisTheMessageThread());
+
+    if (!mRetryController.isReviewing()) {
+        return;
+    }
+
+    mRetryController.reject();
+    mRetryComposition = {};
+    mRetryCompositionReady = false;
+    _stopRetryPreview(true);
+    mRetryPending.store(false);
+}
+
+bool TranscriptionManager::acceptRegionRetry(bool inConfirmEmptyRemoval, std::string* outError)
+{
+    jassert(MessageManager::getInstance()->isThisTheMessageThread());
+
+    if (outError) {
+        outError->clear();
+    }
+
+    const auto fail = [outError](const std::string& inMessage) {
+        if (outError) {
+            *outError = inMessage;
+        }
+        return false;
+    };
+
+    if (!mRetryController.isReviewing()) {
+        return fail("There is no retry candidate to accept.");
+    }
+
+    if (!mRetryCompositionReady) {
+        _validateReviewedRetryCandidate();
+    }
+
+    if (!mRetryController.isReviewing() || !mRetryCompositionReady) {
+        const std::string reason = mRetryController.getError();
+        return fail(reason.empty() ? "The retry candidate is no longer applicable." : reason);
+    }
+
+    std::string stale_error;
+
+    if (!_retryRequestStillCurrent(stale_error)) {
+        mRetryController.fail(stale_error);
+        mRetryComposition = {};
+        mRetryCompositionReady = false;
+        _stopRetryPreview(true);
+        mRetryPending.store(false);
+        return fail(stale_error);
+    }
+
+    if (mRetryComposition.requiresEmptyRemovalConfirmation && !inConfirmEmptyRemoval) {
+        return fail("This candidate removes every note in the selection. Confirm the empty result to accept it.");
+    }
+
+    _stopRetryPreview(false);
+
+    mRetryHistory.commitAccepted(mRetryComposition.proposedRawNotes);
+    mRawNotes = mRetryHistory.getWorking();
+    mFinalizedThrough = mProcessor->getSourceAudioManager()->getAudioSampleDuration();
+
+    RegionRetryState::Provenance provenance;
+    provenance.selectionStart = mRetryComposition.selection.start;
+    provenance.selectionEnd = mRetryComposition.selection.end;
+    provenance.requestedContextStart = mRetryController.getCrop().requestedContext.start;
+    provenance.requestedContextEnd = mRetryController.getCrop().requestedContext.end;
+    provenance.effectiveContextStart = mRetryController.getCrop().effectiveContext.start;
+    provenance.effectiveContextEnd = mRetryController.getCrop().effectiveContext.end;
+    provenance.originSeconds = mRetryController.getCrop().originSeconds;
+
+    for (const msl::InstrumentGroup group: mRetryController.getGroups()) {
+        provenance.groups.push_back(static_cast<int>(group));
+    }
+
+    provenance.modelSize = modelSizeToString(mRetryModelSize);
+    provenance.device = mRetryDeviceLabel;
+    provenance.profileLabel = mRetryController.getProfileLabel();
+    provenance.sourceName = mProcessor->getSourceAudioManager()->getDroppedFilename().toStdString();
+    provenance.codeVersion = ProjectInfo::versionString;
+    provenance.protectedCount = mRetryComposition.protectedNotes.size();
+    provenance.removedCount = mRetryComposition.removedNotes.size();
+    provenance.insertedCount = mRetryComposition.insertedNotes.size();
+    provenance.contextOnlyCount = mRetryComposition.contextOnlyNotes.size();
+    provenance.conflictCount = mRetryComposition.boundaryConflicts.size();
+    provenance.derivedCount = mRetryComposition.derivedNotes.size();
+    provenance.derivedExcludedCount = mRetryComposition.derivedExcludedCount;
+    provenance.acceptedRevision = mRetryHistory.getRevision();
+    provenance.acceptedAtUnixMs = static_cast<double>(Time::getCurrentTime().toMilliseconds());
+
+    const std::size_t inserted_count = mRetryComposition.insertedNotes.size();
+    mLastRetryProvenance = std::move(provenance);
+    mRetryComposition = {};
+    mRetryCompositionReady = false;
+
+    _updateSavedTranscription();
+    _updatePostProcessing();
+    _repaintPianoRoll();
+
+    mRetryController.markAccepted();
+    mRetryPending.store(false);
+
+    NnLogger::write(NnLogger::Level::Info,
+                    "TranscriptionManager: retry accepted: revision " + String(mRetryHistory.getRevision())
+                        + ", " + String(inserted_count) + " notes inserted");
+
+    return true;
+}
+
+bool TranscriptionManager::undoRegionRetry(std::string* outError)
+{
+    jassert(MessageManager::getInstance()->isThisTheMessageThread());
+
+    if (outError) {
+        outError->clear();
+    }
+
+    const auto fail = [outError](const std::string& inMessage) {
+        if (outError) {
+            *outError = inMessage;
+        }
+        return false;
+    };
+
+    if (isRegionRetryActive()) {
+        return fail("Finish or cancel the active retry before undoing.");
+    }
+
+    if (mProcessor->getState() != PopulatedAudioAndMidiRegions) {
+        return fail("A finished transcription is required before undoing a retry.");
+    }
+
+    if (!mRetryHistory.canUndo()) {
+        return fail("There is no retry to undo.");
+    }
+
+    _stopRetryPreview(true);
+
+    if (!mRetryHistory.undo()) {
+        return fail("There is no retry to undo.");
+    }
+
+    mRawNotes = mRetryHistory.getWorking();
+    mLastRetryProvenance.reset();
+    mRetryComposition = {};
+    mRetryCompositionReady = false;
+    mRetryPending.store(false);
+
+    _updateSavedTranscription();
+    _updatePostProcessing();
+    _repaintPianoRoll();
+
+    NnLogger::write(NnLogger::Level::Info,
+                    "TranscriptionManager: retry undone: revision " + String(mRetryHistory.getRevision()));
+    return true;
+}
+
+void TranscriptionManager::setRegionRetryPreview(bool inCandidate)
+{
+    jassert(MessageManager::getInstance()->isThisTheMessageThread());
+
+    if (!mRetryController.isReviewing() || !mRetryCompositionReady) {
+        return;
+    }
+
+    auto* synth = mProcessor->getPlayer()->getSynthController();
+    synth->stopAllNotes();
+
+    if (inCandidate) {
+        _ensureSynthInstruments(mRetryComposition.derivedNotes);
+        auto notes_to_play = mRetryComposition.derivedNotes;
+        synth->setNotes(notes_to_play);
+    } else {
+        auto notes_to_play = mTranscriptionResult.getNotes();
+        synth->setNotes(notes_to_play);
+    }
+
+    mRegionRetryPreviewCandidate = inCandidate;
+    _repaintPianoRoll();
+}
+
+void TranscriptionManager::_validateReviewedRetryCandidate()
+{
+    jassert(MessageManager::getInstance()->isThisTheMessageThread());
+
+    if (!mRetryController.isReviewing()) {
+        return;
+    }
+
+    std::string error;
+
+    if (!_retryRequestStillCurrent(error)) {
+        mRetryController.fail(error);
+        mRetryComposition = {};
+        mRetryCompositionReady = false;
+        mRetryPending.store(false);
+        return;
+    }
+
+    const double duration = mProcessor->getSourceAudioManager()->getAudioSampleDuration();
+    mRetryComposition = RegionRetry::compose(mRetryHistory.getWorking(),
+                                             mRetryController.getCandidateSourceNotes(),
+                                             mRetryController.getCrop().selection,
+                                             mRetryController.getSettings().range,
+                                             duration);
+
+    if (!mRetryComposition.valid) {
+        const std::string reason = mRetryComposition.error;
+        mRetryController.fail(reason);
+        mRetryComposition = {};
+        mRetryCompositionReady = false;
+        mRetryPending.store(false);
+        return;
+    }
+
+    mRetryCompositionReady = true;
+}
+
+bool TranscriptionManager::_retryRequestStillCurrent(std::string& outError) const
+{
+    if (mProcessor->getState() != PopulatedAudioAndMidiRegions) {
+        outError = "A finished transcription is required before accepting a retry.";
+        return false;
+    }
+
+    if (mJobActive.load()) {
+        outError = "A transcription is running.";
+        return false;
+    }
+
+    if (mRetryHistory.getRevision() != mRetryController.getAcceptedRevision()) {
+        outError = "The accepted transcription changed during the retry. Start it again.";
+        return false;
+    }
+
+    if (mProcessor->getSourceAudioManager()->getSourceGeneration()
+        != mRetryController.getSourceGeneration()) {
+        outError = "The audio changed during the retry. Start it again.";
+        return false;
+    }
+
+    const InstrumentPresetSettings::Settings current =
+        InstrumentPresetState::getSettings(mProcessor->getValueTree());
+
+    if (!(current.range == mRetryController.getSettings().range)) {
+        outError = "The output range changed during the retry. Start it again.";
+        return false;
+    }
+
+    // The conditioning groups belong to the retry, not to the full-song selection: the controller
+    // owns an immutable copy and the panel locks them while a candidate exists. Only the output
+    // range, which shapes the reviewed derivation, has to match the state tree.
+
+    const double duration = mProcessor->getSourceAudioManager()->getAudioSampleDuration();
+    std::string interval_error;
+
+    if (!RegionRetry::isValidInterval(mRetryController.getCrop().effectiveContext, duration, &interval_error)
+        || mRetryController.getCrop().effectiveContext.end > duration + 1e-9) {
+        outError = interval_error.empty() ? "The retry context no longer matches the audio." : interval_error;
+        return false;
+    }
+
+    return true;
+}
+
+void TranscriptionManager::_stopRetryPreview(bool inRestoreAccepted)
+{
+    auto* synth = mProcessor->getPlayer()->getSynthController();
+    synth->stopAllNotes();
+
+    if (inRestoreAccepted) {
+        auto notes_to_play = mTranscriptionResult.getNotes();
+        synth->setNotes(notes_to_play);
+    }
+
+    mRegionRetryPreviewCandidate = false;
+}
+
+void TranscriptionManager::_clearRetryState()
+{
+    mRetryController.clear();
+    mRetryHistory.clear();
+    mRetryComposition = {};
+    mRetryCompositionReady = false;
+    mRegionRetryPreviewCandidate = false;
+    mLastRetryProvenance.reset();
+    mRetryPending.store(false);
+}
+
 void TranscriptionManager::_ensureSynthInstruments()
+{
+    _ensureSynthInstruments(mTranscriptionResult.getNotes());
+}
+
+void TranscriptionManager::_ensureSynthInstruments(const std::vector<NoteEvent>& inNotes)
 {
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
 
@@ -299,7 +871,7 @@ void TranscriptionManager::_ensureSynthInstruments()
     // question answerable from the notes alone rather than from a second, driftable record.
     std::array<bool, NUM_INSTRUMENT_IDS> seen {};
 
-    for (const NoteEvent& note: mTranscriptionResult.getNotes()) {
+    for (const NoteEvent& note: inNotes) {
         if (note.program >= 0 && note.program < NUM_INSTRUMENT_IDS) {
             seen[static_cast<std::size_t>(note.program)] = true;
         }
@@ -374,7 +946,16 @@ void TranscriptionManager::clear()
     // path here either runs before the job is launched or after _handleFinishedJob.
     jassert(!mJobActive.load());
 
-    mMuscriptorEngine.reset();
+    // A retry worker is not gated by mJobActive: cancel it, and if its worker has not settled yet
+    // leave the engine reset to the timer, after poll() has reaped it.
+    _clearRetryState();
+    if (mRetryController.isWorkerActive()) {
+        mResetEngineAfterRetry = true;
+    } else {
+        mMuscriptorEngine.reset();
+        mResetEngineAfterRetry = false;
+    }
+
     mJobFinished = false;
     mRawNotes.clear();
     mRawNotes.shrink_to_fit();
@@ -413,9 +994,13 @@ void TranscriptionManager::startTranscription()
 
     // The Transcribe button only hides on the next timer tick, so a second click can arrive while
     // the first job is already running. Everything below writes state that job owns.
-    if (mProcessor->getState() != AudioLoaded || mJobActive.load()) {
+    if (mProcessor->getState() != AudioLoaded || mJobActive.load() || isRegionRetryActive()
+        || mResetEngineAfterRetry) {
         return;
     }
+
+    // A stale retry history cannot describe the transcription this run is about to replace.
+    _clearRetryState();
 
     // The stored size is a preference: when that checkpoint is missing and another is there, the
     // run uses the one that is there.
@@ -457,7 +1042,7 @@ void TranscriptionManager::resumeTranscription()
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
 
     if (mProcessor->getState() != Paused || mJobActive.load() || mResumePoint.empty()
-        || !mTranscriptionModelSize.has_value()) {
+        || !mTranscriptionModelSize.has_value() || isRegionRetryActive() || mResetEngineAfterRetry) {
         return;
     }
 
@@ -483,6 +1068,9 @@ void TranscriptionManager::resumeTranscription()
 
 void TranscriptionManager::_launchJob()
 {
+    // One engine, one run: a retry always finishes or is cancelled and reaped first.
+    jassert(!isRegionRetryActive() && !mResetEngineAfterRetry);
+
     // Armed before the Processing state is published, not after: that state is what makes the
     // pause button live, and reset() is what clears a pending cancellation request. Doing it in
     // this order means no click can be discarded, without having to argue about which thread
@@ -544,6 +1132,29 @@ ValueTree TranscriptionManager::createStateTree() const
         tree.setProperty(NnId::FinalizedThroughId, saved.finalizedThrough, nullptr);
         tree.setProperty(NnId::ResumePointId, String(saved.resumePoint), nullptr);
         tree.setProperty(NnId::ResumeProgressId, saved.resumeProgress, nullptr);
+        return tree;
+    }
+
+    if (saved.retry.has_value()) {
+        const SavedRetryState& retry = *saved.retry;
+        ValueTree retry_tree(NnId::RegionRetryStateId);
+        retry_tree.setProperty(NnId::RegionRetryFormatVersionId, REGION_RETRY_FORMAT_VERSION, nullptr);
+        retry_tree.setProperty(NnId::RegionRetryRevisionId, static_cast<int64>(retry.revision), nullptr);
+        retry_tree.setProperty(NnId::RegionRetryOriginalNotesId, String(retry.originalNotesJson), nullptr);
+
+        if (retry.hasUndo) {
+            retry_tree.setProperty(NnId::RegionRetryUndoNotesId, String(retry.undoNotesJson), nullptr);
+            retry_tree.setProperty(NnId::RegionRetryUndoRevisionId, static_cast<int64>(retry.undoRevision), nullptr);
+        }
+
+        if (!retry.provenanceJson.empty()) {
+            retry_tree.setProperty(NnId::RegionRetryProvenanceId, String(retry.provenanceJson), nullptr);
+        }
+
+        // The candidate is transient and never saved. This tells a restored session that what it
+        // sees is the last accepted result, not the trial the user was listening to when saving.
+        retry_tree.setProperty(NnId::RegionRetryPendingTrialId, mRetryPending.load(), nullptr);
+        tree.addChild(retry_tree, -1, nullptr);
     }
 
     return tree;
@@ -595,6 +1206,90 @@ void TranscriptionManager::restoreFromStateTree(const ValueTree& inFullState)
     mRawNotes = std::move(*notes);
     mTranscriptionModelSize = model_size.value_or(DEFAULT_MODEL_SIZE);
 
+    mRetryController.clear();
+    mRetryComposition = {};
+    mRetryCompositionReady = false;
+    mRegionRetryPreviewCandidate = false;
+    mLastRetryProvenance.reset();
+    mRetryPending.store(false);
+
+    bool pending_trial = false;
+    bool unknown_retry_version = false;
+
+    if (!finished) {
+        mRetryHistory.clear();
+    } else {
+        bool restored_retry = false;
+        const ValueTree retry_tree = tree.getChildWithName(NnId::RegionRetryStateId);
+
+        if (retry_tree.isValid()) {
+            const int retry_version =
+                static_cast<int>(retry_tree.getProperty(NnId::RegionRetryFormatVersionId));
+
+            if (retry_version == REGION_RETRY_FORMAT_VERSION) {
+                auto original = RegionRetryState::parseNotes(
+                    retry_tree.getProperty(NnId::RegionRetryOriginalNotesId).toString().toStdString(), duration);
+
+                if (original.has_value()) {
+                    std::optional<RegionRetry::UndoSnapshot> undo;
+                    const String undo_json =
+                        retry_tree.getProperty(NnId::RegionRetryUndoNotesId).toString();
+
+                    if (undo_json.isNotEmpty()) {
+                        auto undo_notes = RegionRetryState::parseNotes(undo_json.toStdString(), duration);
+
+                        if (undo_notes.has_value()) {
+                            const auto raw_revision = static_cast<int64>(
+                                retry_tree.getProperty(NnId::RegionRetryUndoRevisionId));
+                            undo = RegionRetry::UndoSnapshot {std::move(*undo_notes),
+                                                               raw_revision > 0
+                                                                   ? static_cast<std::uint64_t>(raw_revision)
+                                                                   : 0};
+                        } else {
+                            // Missing undo history is recoverable: keep the accepted notes and drop
+                            // only the level that cannot be read.
+                            NnLogger::write(NnLogger::Level::Warning,
+                                            "TranscriptionManager: unreadable retry undo notes ignored");
+                        }
+                    }
+
+                    const auto raw_revision =
+                        static_cast<int64>(retry_tree.getProperty(NnId::RegionRetryRevisionId));
+                    mRetryHistory.restore(std::move(*original),
+                                          mRawNotes,
+                                          std::move(undo),
+                                          raw_revision > 0 ? static_cast<std::uint64_t>(raw_revision) : 0);
+
+                    const String provenance_json =
+                        retry_tree.getProperty(NnId::RegionRetryProvenanceId).toString();
+
+                    if (provenance_json.isNotEmpty()) {
+                        mLastRetryProvenance =
+                            RegionRetryState::Provenance::parse(provenance_json.toStdString());
+                    }
+
+                    pending_trial =
+                        static_cast<bool>(retry_tree.getProperty(NnId::RegionRetryPendingTrialId));
+                    restored_retry = true;
+                } else {
+                    NnLogger::write(NnLogger::Level::Warning,
+                                    "TranscriptionManager: unreadable retry history ignored");
+                }
+            } else {
+                unknown_retry_version = true;
+                NnLogger::write(NnLogger::Level::Warning,
+                                "TranscriptionManager: unknown retry history version "
+                                    + String(retry_version) + " ignored");
+            }
+        }
+
+        if (!restored_retry) {
+            // Sessions saved before retries, and unreadable extensions, open as one accepted
+            // transcription with no undo level.
+            mRetryHistory.reset(mRawNotes);
+        }
+    }
+
     if (finished) {
         mFinalizedThrough = duration;
     } else {
@@ -614,6 +1309,22 @@ void TranscriptionManager::restoreFromStateTree(const ValueTree& inFullState)
 
     _updatePostProcessing();
     _repaintPianoRoll();
+
+    if (pending_trial) {
+        NativeMessageBox::showMessageBoxAsync(
+            MessageBoxIconType::NoIcon,
+            "Retry not restored.",
+            "This session was saved while a retry was running or waiting for review. "
+            "The accepted transcription was restored; the unaccepted candidate was not saved.");
+    }
+
+    if (unknown_retry_version) {
+        NativeMessageBox::showMessageBoxAsync(MessageBoxIconType::NoIcon,
+                                              "Retry history not restored.",
+                                              "This session's retry history was saved by a newer version. "
+                                              "The accepted transcription was restored without its retry undo "
+                                              "level.");
+    }
 }
 
 void TranscriptionManager::_updateSavedTranscription()
@@ -621,7 +1332,30 @@ void TranscriptionManager::_updateSavedTranscription()
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
     jassert(mTranscriptionModelSize.has_value());
 
-    SavedTranscription saved {mRawNotes, *mTranscriptionModelSize, mFinalizedThrough, mResumePoint, mResumeProgress};
+    SavedTranscription saved {mRawNotes,
+                              *mTranscriptionModelSize,
+                              mFinalizedThrough,
+                              mResumePoint,
+                              mResumeProgress,
+                              std::nullopt};
+
+    if (mResumePoint.empty() && (mRetryHistory.getRevision() > 0 || mRetryPending.load())) {
+        SavedRetryState retry;
+        retry.originalNotesJson = RegionRetryState::notesToJson(mRetryHistory.getOriginal());
+        retry.revision = mRetryHistory.getRevision();
+
+        if (const auto& undo = mRetryHistory.getUndo()) {
+            retry.hasUndo = true;
+            retry.undoNotesJson = RegionRetryState::notesToJson(undo->notes);
+            retry.undoRevision = undo->revision;
+        }
+
+        if (mLastRetryProvenance.has_value()) {
+            retry.provenanceJson = mLastRetryProvenance->serialize();
+        }
+
+        saved.retry = std::move(retry);
+    }
 
     const ScopedLock sl(mSavedTranscriptionLock);
     mSavedTranscription = std::move(saved);

@@ -67,6 +67,8 @@ public:
 
     PianoRoll* getPianoRoll();
 
+    TimeRuler& getTimeRuler();
+
     const double mBaseNumPixelsPerSecond = 100.0;
 
     // The waveform, the ruler and the piano roll are stacked inside this one scrolling region, so

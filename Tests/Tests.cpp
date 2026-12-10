@@ -2,9 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <limits>
 #include <map>
+#include <mutex>
 #include <span>
 #include <string>
 #include <utility>
@@ -20,6 +24,9 @@
 #include "NoteEvent.h"
 #include "NoteRangeFilter.h"
 #include "NoteScheduler.h"
+#include "RegionRetry.h"
+#include "RegionRetryController.h"
+#include "RegionRetryState.h"
 #include "TranscriptionResult.h"
 #include "NnId.h"
 #include "PianoRollRange.h"
@@ -2355,6 +2362,930 @@ void testTranscriptionResultNotification()
     result.removeChangeListener(&listener);
 }
 
+void testRetryCropPlanIsSampleAccurateAndOriginMatched()
+{
+    constexpr double rate = 16000.0;
+    const int total = static_cast<int>(rate * 240.0);
+
+    const RegionRetry::SourceInterval selection {220.0006, 230.0006};
+    const RegionRetry::CropPlan plan = RegionRetry::planCrop(selection, 5.0, rate, total);
+
+    check(plan.valid && plan.error.empty(), "a plain selection plans a valid crop");
+    check(std::abs(plan.requestedContext.start - 215.0006) < 1e-9
+              && std::abs(plan.requestedContext.end - 235.0006) < 1e-9,
+          "the requested context is the selection plus the context on both sides");
+    check(plan.firstSample == 3440009 && plan.lastSampleExclusive == 3760010,
+          "the crop maps the requested context to floor/ceil samples");
+    check(plan.numSamples == plan.lastSampleExclusive - plan.firstSample, "the crop has the rounded sample count");
+    check(std::abs(plan.originSeconds - plan.firstSample / rate) < 1e-12,
+          "the origin is the first sample, not the requested context start");
+    check(std::abs(plan.effectiveContext.start - plan.originSeconds) < 1e-12
+              && std::abs(plan.effectiveContext.end - plan.lastSampleExclusive / rate) < 1e-12,
+          "the effective context is exactly the sample-derived interval");
+    check(std::abs(plan.originSeconds + 10.0 - 225.0005625) < 1e-9,
+          "a crop-local note reaches source time with a single origin offset");
+
+    const RegionRetry::CropPlan clamped_start = RegionRetry::planCrop({0.25, 1.0}, 5.0, rate, static_cast<int>(rate * 6));
+    check(clamped_start.valid && clamped_start.firstSample == 0
+              && std::abs(clamped_start.effectiveContext.start) < 1e-12,
+          "a context wider than the audio starts at the first sample");
+
+    const RegionRetry::CropPlan clamped_end = RegionRetry::planCrop({1.5, 1.9}, 0.5, rate, static_cast<int>(rate * 2));
+    check(clamped_end.valid && clamped_end.lastSampleExclusive == static_cast<int>(rate * 2)
+              && std::abs(clamped_end.effectiveContext.end - 2.0) < 1e-12,
+          "a context past the audio ends at the last sample");
+    check(std::abs(clamped_end.effectiveContext.end - clamped_end.originSeconds - clamped_end.numSamples / rate)
+              < 1e-12,
+          "the effective interval and the sample count agree");
+
+    const RegionRetry::CropPlan no_context = RegionRetry::planCrop({2.0, 3.0}, 0.0, rate, static_cast<int>(rate * 6));
+    check(no_context.valid && std::abs(no_context.requestedContext.start - 2.0) < 1e-12
+              && std::abs(no_context.requestedContext.end - 3.0) < 1e-12,
+          "zero context crops exactly the selection");
+
+    check(!RegionRetry::planCrop({2.0, 2.0}, 5.0, rate, total).valid, "an empty selection has no crop");
+    check(!RegionRetry::planCrop({2.0, 1.0}, 5.0, rate, total).valid, "a reversed selection has no crop");
+    check(!RegionRetry::planCrop({-1.0, 1.0}, 5.0, rate, total).valid, "a negative selection start is rejected");
+    check(!RegionRetry::planCrop({0.0, 240.5}, 0.0, rate, total).valid,
+          "a selection past the audio is rejected");
+    check(!RegionRetry::planCrop({std::numeric_limits<double>::quiet_NaN(), 1.0}, 5.0, rate, total).valid,
+          "a non-finite selection is rejected");
+    check(!RegionRetry::planCrop({2.0, 3.0}, -1.0, rate, total).valid, "negative context is rejected");
+    check(!RegionRetry::planCrop({2.0, 3.0}, 5.0, 0.0, total).valid, "a zero sample rate is rejected");
+    check(!RegionRetry::planCrop({2.0, 3.0}, 5.0, rate, 0).valid, "an empty source is rejected");
+
+    const RegionRetry::CropPlan at_end = RegionRetry::planCrop({239.0, 240.0}, 0.0, rate, total);
+    check(at_end.valid && at_end.lastSampleExclusive == total,
+          "a selection ending exactly at the audio duration is valid");
+}
+
+void testRetryEligibilityIsConservativeAtBothEdges()
+{
+    const RegionRetry::SourceInterval selection {10.0, 15.0};
+
+    check(!RegionRetry::isEligibleForReplacement(makeNote(9.0, 10.0, 60), selection),
+          "a note ending at the selection start is protected, not replaced");
+    check(RegionRetry::isEligibleForReplacement(makeNote(10.0, 10.5, 60), selection),
+          "a note starting at the selection start is replaceable");
+    check(RegionRetry::isEligibleForReplacement(makeNote(14.5, 15.0, 60), selection),
+          "a note ending at the selection end is replaceable");
+    check(!RegionRetry::isEligibleForReplacement(makeNote(15.0, 15.5, 60), selection),
+          "a note starting at the selection end is protected");
+    check(!RegionRetry::isEligibleForReplacement(makeNote(9.5, 10.5, 60), selection),
+          "a note crossing the left edge is protected");
+    check(!RegionRetry::isEligibleForReplacement(makeNote(14.5, 15.5, 60), selection),
+          "a note crossing the right edge is protected");
+    check(!RegionRetry::isEligibleForReplacement(makeNote(9.0, 16.0, 60), selection),
+          "a note crossing both edges is protected");
+    check(!RegionRetry::isEligibleForReplacement(makeNote(11.0, 12.0, 60), {10.0, 10.5}),
+          "a note beyond a narrow selection is protected");
+}
+
+void testRetryCompositionOwnsTheBoundaries()
+{
+    const RegionRetry::SourceInterval selection {10.0, 15.0};
+    constexpr double duration = 30.0;
+
+    const std::vector<NoteEvent> baseline = {
+        makeNote(9.0, 10.0, 60, PIANO), // ends exactly at the start: protected
+        makeNote(9.2, 9.8, 60, PIANO), // protected unison with the note above
+        makeNote(9.5, 10.5, 62, PIANO), // crosses the start: protected
+        makeNote(9.1, 9.9, 65, PIANO), // protected pitch also played by the candidate on bass
+        makeNote(10.0, 10.5, 64, PIANO), // inside: removed
+        makeNote(12.0, 13.0, 65, PIANO), // inside: removed
+        makeNote(12.5, 13.2, 65, PIANO), // overlapping same-pitch unison: removed too
+        makeNote(11.0, 12.0, 40, BASS), // another instrument inside: removed
+        makeNote(15.0, 15.5, 67, PIANO), // starts at the end: protected
+        makeNote(14.5, 15.5, 69, PIANO), // crosses the end: protected
+        makeNote(9.0, 16.0, 71, PIANO), // crosses both edges: protected
+    };
+
+    std::vector<NoteEvent> candidate = {
+        makeNote(10.5, 11.0, 72, PIANO), // inserted
+        makeNote(10.6, 11.0, 65, BASS), // same pitch as a protected piano note: allowed
+        makeNote(13.0, 13.5, 38, DRUMS), // drum inside: inserted
+        makeNote(9.8, 10.2, 74, PIANO), // context only: crosses the start
+        makeNote(14.8, 15.2, 75, PIANO), // context only: crosses the end
+        makeNote(15.0, 15.4, 76, PIANO), // context only: starts at the end
+        makeNote(14.9, 15.1, 77, PIANO), // context only: ends past the end
+    };
+
+    const RegionRetry::Composition composition =
+        RegionRetry::compose(baseline, candidate, selection, {}, duration);
+    check(composition.valid, "the candidate replaces only the selected material: " + composition.error);
+    check(composition.boundaryConflicts.empty(), "a same-pitch note on another instrument is not a conflict");
+    check(composition.contextOnlyNotes.size() == 4, "notes crossing either edge stay diagnostic context");
+    check(composition.insertedNotes.size() == 3, "only contained candidate notes are inserted");
+    check(composition.removedNotes.size() == 4, "only contained baseline notes are removed");
+    check(composition.protectedNotes.size() == 7, "every boundary note is protected");
+
+    std::vector<NoteEvent> expected_protected = {
+        makeNote(9.0, 10.0, 60, PIANO),
+        makeNote(9.2, 9.8, 60, PIANO),
+        makeNote(9.5, 10.5, 62, PIANO),
+        makeNote(9.1, 9.9, 65, PIANO),
+        makeNote(15.0, 15.5, 67, PIANO),
+        makeNote(14.5, 15.5, 69, PIANO),
+        makeNote(9.0, 16.0, 71, PIANO),
+    };
+    NoteEvent::sortEvents(expected_protected);
+    check(sameNotes(composition.protectedNotes, expected_protected),
+          "protected notes keep their exact values whatever the candidate contains");
+
+    std::vector<NoteEvent> expected_removed = {
+        makeNote(10.0, 10.5, 64, PIANO),
+        makeNote(12.0, 13.0, 65, PIANO),
+        makeNote(12.5, 13.2, 65, PIANO),
+        makeNote(11.0, 12.0, 40, BASS),
+    };
+    NoteEvent::sortEvents(expected_removed);
+    check(sameNotes(composition.removedNotes, expected_removed), "every contained baseline note is replaced");
+
+    std::vector<NoteEvent> expected_inserted = {
+        makeNote(10.5, 11.0, 72, PIANO),
+        makeNote(10.6, 11.0, 65, BASS),
+        makeNote(13.0, 13.5, 38, DRUMS),
+    };
+    NoteEvent::sortEvents(expected_inserted);
+    check(sameNotes(composition.insertedNotes, expected_inserted), "every contained candidate note is inserted");
+
+    std::vector<NoteEvent> expected_proposed = composition.protectedNotes;
+    expected_proposed.insert(expected_proposed.end(), expected_inserted.begin(), expected_inserted.end());
+    NoteEvent::sortEvents(expected_proposed);
+    check(sameNotes(composition.proposedRawNotes, expected_proposed),
+          "the proposal is protected notes plus inserted notes, in production order");
+
+    for (const NoteEvent& note: composition.contextOnlyNotes) {
+        const bool in_proposal = std::any_of(composition.proposedRawNotes.begin(),
+                                             composition.proposedRawNotes.end(),
+                                             [&note](const NoteEvent& inProposed) {
+                                                 return inProposed.pitch == note.pitch
+                                                        && juce::exactlyEqual(inProposed.startTime, note.startTime);
+                                             });
+        check(!in_proposal, "context-only candidate notes never enter the proposal");
+    }
+
+    check(composition.groupChanges.size() == 3, "group changes cover every affected instrument");
+    check(composition.groupChanges[0].program == PIANO && composition.groupChanges[0].removed == 3
+              && composition.groupChanges[0].inserted == 1,
+          "piano counts its removed and inserted notes");
+    check(composition.groupChanges[1].program == BASS && composition.groupChanges[1].removed == 1
+              && composition.groupChanges[1].inserted == 1,
+          "bass counts its removed and inserted notes");
+    check(composition.groupChanges[2].program == DRUMS && composition.groupChanges[2].removed == 0
+              && composition.groupChanges[2].inserted == 1,
+          "drums count an inserted hit without being merged into a melodic group");
+
+    const RegionRetry::Composition again = RegionRetry::compose(baseline, candidate, selection, {}, duration);
+    check(sameNotes(again.proposedRawNotes, composition.proposedRawNotes)
+              && sameNotes(again.derivedNotes, composition.derivedNotes),
+          "composition is deterministic for the same input");
+}
+
+void testRetryCompositionRejectsBoundaryConflicts()
+{
+    const RegionRetry::SourceInterval selection {10.0, 15.0};
+    constexpr double duration = 30.0;
+
+    const std::vector<NoteEvent> baseline = {
+        makeNote(9.5, 10.5, 60, PIANO),
+        makeNote(11.0, 12.0, 62, PIANO),
+    };
+
+    const RegionRetry::Composition conflict =
+        RegionRetry::compose(baseline, {makeNote(10.2, 10.8, 60, PIANO)}, selection, {}, duration);
+    check(!conflict.valid, "an inserted note overlapping a protected same-pitch note is rejected");
+    check(conflict.boundaryConflicts.size() == 1, "the conflicting candidate note is identified");
+    check(conflict.proposedRawNotes.size() == 2,
+          "the rejected proposal still carries the protected and inserted notes for inspection");
+    check(conflict.error.find("boundary") != std::string::npos, "the rejection names the boundary");
+
+    const RegionRetry::Composition other_program =
+        RegionRetry::compose(baseline, {makeNote(10.2, 10.8, 60, BASS)}, selection, {}, duration);
+    check(other_program.valid, "the same pitch on another instrument does not collide");
+    check(other_program.groupChanges.size() == 2 && other_program.groupChanges[0].removed == 1,
+          "the other instrument's insertion is counted without touching the protected note");
+
+    const RegionRetry::Composition other_pitch =
+        RegionRetry::compose(baseline, {makeNote(10.2, 10.8, 61, PIANO)}, selection, {}, duration);
+    check(other_pitch.valid, "a different pitch does not collide with the protected note");
+}
+
+void testRetryCompositionRejectsMergeSeams()
+{
+    const RegionRetry::SourceInterval selection {10.0, 15.0};
+    constexpr double duration = 30.0;
+
+    // The protected note crosses the start and overlaps a selected same-pitch note. Removing the
+    // selected note shortens the merged duration, so accepting would alter protected material.
+    const std::vector<NoteEvent> seam_baseline = {
+        makeNote(9.0, 10.2, 60, PIANO),
+        makeNote(10.0, 10.5, 60, PIANO),
+        makeNote(11.0, 12.0, 64, PIANO),
+    };
+
+    const RegionRetry::Composition seam = RegionRetry::compose(
+        seam_baseline, {makeNote(11.0, 12.0, 66, PIANO)}, selection, {}, duration);
+    check(!seam.valid, "a merge that would shorten protected material is rejected");
+    check(seam.error.find("merge") != std::string::npos, "the rejection names the merge");
+    check(seam.protectedNotes.size() == 1 && seam.removedNotes.size() == 2,
+          "the seam composition still classifies the baseline notes");
+
+    // Touching notes do not merge: a note that ends exactly at the selection start stays protected
+    // and the selected note beside it can be replaced cleanly.
+    const std::vector<NoteEvent> touching_baseline = {
+        makeNote(9.0, 10.0, 60, PIANO),
+        makeNote(10.0, 10.5, 60, PIANO),
+    };
+    const RegionRetry::Composition touching = RegionRetry::compose(
+        touching_baseline, {makeNote(10.0, 10.4, 62, PIANO)}, selection, {}, duration);
+    check(touching.valid, "a note ending exactly at the selection start does not create a merge seam");
+    check(touching.protectedNotes.size() == 1 && touching.removedNotes.size() == 1,
+          "the boundary note and the selected note are classified separately");
+}
+
+void testRetryCompositionHandlesEmptyAndInvalidCandidates()
+{
+    const RegionRetry::SourceInterval selection {10.0, 15.0};
+    constexpr double duration = 30.0;
+
+    const RegionRetry::Composition empty_candidate =
+        RegionRetry::compose({makeNote(11.0, 12.0, 60, PIANO)}, {}, selection, {}, duration);
+    check(empty_candidate.valid && empty_candidate.requiresEmptyRemovalConfirmation,
+          "an empty candidate is valid but asks for a second confirmation");
+    check(empty_candidate.removedNotes.size() == 1 && empty_candidate.insertedNotes.empty(),
+          "the empty candidate removes the selected notes");
+    check(empty_candidate.derivedNotes.empty(), "the derived result is empty");
+
+    const RegionRetry::Composition empty_everything = RegionRetry::compose({}, {}, selection, {}, duration);
+    check(empty_everything.valid && !empty_everything.requiresEmptyRemovalConfirmation,
+          "an empty selection with an empty candidate needs no confirmation");
+
+    NoteEvent not_finite = makeNote(11.0, 12.0, 60, PIANO);
+    not_finite.startTime = std::numeric_limits<double>::quiet_NaN();
+    check(!RegionRetry::isValidNoteEvent(not_finite), "a non-finite note is invalid");
+    const RegionRetry::Composition invalid =
+        RegionRetry::compose({}, {not_finite}, selection, {}, duration);
+    check(!invalid.valid && invalid.error.find("invalid") != std::string::npos,
+          "a malformed candidate note rejects the composition");
+
+    NoteEvent bad_amplitude = makeNote(11.0, 12.0, 60, PIANO);
+    bad_amplitude.amplitude = 1.5;
+    check(!RegionRetry::isValidNoteEvent(bad_amplitude), "an out-of-range amplitude is invalid");
+
+    NoteEvent bad_program = makeNote(11.0, 12.0, 60, NUM_INSTRUMENT_IDS);
+    check(!RegionRetry::isValidNoteEvent(bad_program), "a program outside the instrument range is invalid");
+
+    NoteEvent reversed = makeNote(12.0, 11.0, 60, PIANO);
+    check(!RegionRetry::isValidNoteEvent(reversed), "a note ending before it starts is invalid");
+}
+
+void testRetryCompositionAppliesTheRangeAndKeepsDrums()
+{
+    const RegionRetry::SourceInterval selection {10.0, 15.0};
+    constexpr double duration = 30.0;
+
+    InstrumentPresetSettings::NoteRangeSettings range;
+    range.enabled = true;
+    range.minimum = 60;
+    range.maximum = 64;
+
+    const std::vector<NoteEvent> baseline = {
+        makeNote(11.0, 12.0, 40, PIANO),
+        makeNote(15.0, 16.0, 38, DRUMS),
+    };
+    const std::vector<NoteEvent> candidate = {
+        makeNote(11.5, 12.5, 72, PIANO),
+        makeNote(12.5, 13.5, 62, PIANO),
+        makeNote(13.5, 14.0, 40, DRUMS),
+    };
+
+    const RegionRetry::Composition composition =
+        RegionRetry::compose(baseline, candidate, selection, range, duration);
+    check(composition.valid, "the range does not make a composition invalid: " + composition.error);
+    check(composition.derivedExcludedCount == 1, "the out-of-range inserted note is counted as excluded");
+    check(composition.derivedNotes.size() == 3, "the in-range note and both drums survive the range");
+    check(std::any_of(composition.derivedNotes.begin(), composition.derivedNotes.end(), [](const NoteEvent& note) {
+              return note.program == DRUMS && note.pitch == 40;
+          }),
+          "the inserted drum keeps its drum program and is never range-filtered");
+}
+
+void testRetryHistoryKeepsOneUndoLevel()
+{
+    const std::vector<NoteEvent> original = {makeNote(0.0, 1.0, 60, PIANO)};
+    const std::vector<NoteEvent> first = {makeNote(0.0, 1.0, 62, PIANO)};
+    const std::vector<NoteEvent> second = {makeNote(0.0, 1.0, 64, PIANO)};
+
+    RegionRetry::History history;
+    history.reset(original);
+    check(sameNotes(history.getOriginal(), original) && sameNotes(history.getWorking(), original),
+          "reset makes the original and the working result the same");
+    check(history.getRevision() == 0 && !history.canUndo(), "a fresh transcription has no undo level");
+
+    history.commitAccepted(first);
+    check(sameNotes(history.getWorking(), first) && sameNotes(history.getOriginal(), original),
+          "accepting changes the working result and leaves the original untouched");
+    check(history.getRevision() == 1 && history.canUndo(), "accepting adds one revision and one undo level");
+
+    history.commitAccepted(second);
+    check(sameNotes(history.getWorking(), second) && history.getRevision() == 2, "the next accept replaces the working result");
+    check(history.canUndo() && sameNotes(history.getUndo()->notes, first) && history.getUndo()->revision == 1,
+          "the undo level is the immediately previous accepted result, not the original");
+
+    check(history.undo(), "undo succeeds when a level exists");
+    check(sameNotes(history.getWorking(), first) && history.getRevision() == 3,
+          "undo restores the previous result and advances the revision");
+    check(!history.canUndo() && sameNotes(history.getOriginal(), original), "a second undo has nothing to restore");
+
+    history.restore(original, second, RegionRetry::UndoSnapshot {first, 1}, 9);
+    check(sameNotes(history.getOriginal(), original) && sameNotes(history.getWorking(), second)
+              && history.getRevision() == 9,
+          "a restored session keeps its distinct original, working result and revision");
+    check(history.canUndo() && sameNotes(history.getUndo()->notes, first),
+          "a restored session keeps its undo level");
+
+    history.clear();
+    check(history.getOriginal().empty() && history.getWorking().empty() && !history.canUndo()
+              && history.getRevision() == 0,
+          "clear resets the history");
+}
+
+void testRetryStateRoundTripsNotesAndProvenance()
+{
+    std::vector<NoteEvent> notes = {
+        makeNote(0.125, 0.5, 60, PIANO),
+        makeNote(1.25, 2.5, 38, DRUMS),
+        makeNote(3.125, 3.5, 61, BASS),
+    };
+    notes[0].amplitude = 0.5;
+    notes[1].amplitude = 0.75;
+    notes[2].amplitude = 0.25;
+
+    const std::optional<std::vector<NoteEvent>> parsed =
+        RegionRetryState::parseNotes(RegionRetryState::notesToJson(notes), 10.0);
+    check(parsed.has_value() && sameNotes(*parsed, notes), "the amplitude-bearing notes round-trip exactly");
+
+    check(RegionRetryState::parseNotes("[]", 10.0).has_value()
+              && RegionRetryState::parseNotes("[]", 10.0)->empty(),
+          "an empty notes array is a valid undo level");
+    check(!RegionRetryState::parseNotes("[[0,1,60]]", 10.0).has_value(), "a short note entry is rejected");
+    check(!RegionRetryState::parseNotes("[[0,1,60,0,2]]", 10.0).has_value(), "an invalid amplitude is rejected");
+    check(!RegionRetryState::parseNotes("[[11,12,60,0,0.5]]", 10.0).has_value(),
+          "a note starting past the audio is rejected");
+    check(!RegionRetryState::parseNotes("not json", 10.0).has_value(), "malformed notes JSON is rejected");
+
+    RegionRetryState::Provenance provenance;
+    provenance.selectionStart = 10.5;
+    provenance.selectionEnd = 20.5;
+    provenance.requestedContextStart = 5.5;
+    provenance.requestedContextEnd = 25.5;
+    provenance.effectiveContextStart = 5.5;
+    provenance.effectiveContextEnd = 25.5;
+    provenance.originSeconds = 5.5;
+    provenance.groups = {12, 33, msl::DRUM_PROGRAM};
+    provenance.modelSize = "medium";
+    provenance.device = "metal";
+    provenance.profileLabel = "Piano and bass";
+    provenance.sourceName = "mix.wav";
+    provenance.codeVersion = "1.0.0";
+    provenance.protectedCount = 4;
+    provenance.removedCount = 7;
+    provenance.insertedCount = 5;
+    provenance.contextOnlyCount = 2;
+    provenance.conflictCount = 0;
+    provenance.derivedCount = 9;
+    provenance.derivedExcludedCount = 1;
+    provenance.acceptedRevision = 12;
+    provenance.acceptedAtUnixMs = 1750000000000.0;
+
+    const std::optional<RegionRetryState::Provenance> parsed_provenance =
+        RegionRetryState::Provenance::parse(provenance.serialize());
+    check(parsed_provenance.has_value(), "provenance JSON parses back");
+    check(parsed_provenance->formatVersion == RegionRetryState::CURRENT_FORMAT_VERSION
+              && std::abs(parsed_provenance->selectionStart - 10.5) < 1e-9
+              && std::abs(parsed_provenance->originSeconds - 5.5) < 1e-9,
+          "provenance keeps the interval and sample origin");
+    check(parsed_provenance->groups == provenance.groups && parsed_provenance->removedCount == 7
+              && parsed_provenance->insertedCount == 5 && parsed_provenance->acceptedRevision == 12,
+          "provenance keeps groups, counts and the accepted revision");
+    check(parsed_provenance->modelSize == "medium" && parsed_provenance->device == "metal"
+              && parsed_provenance->sourceName == "mix.wav",
+          "provenance keeps the model, device and source identity");
+
+    check(!RegionRetryState::Provenance::parse("not json").has_value(), "malformed provenance is ignored");
+    check(!RegionRetryState::Provenance::parse(R"({"formatVersion":1})").has_value(),
+          "provenance missing required fields is ignored");
+}
+
+void testRetrySavedSessionRestoresWorkingNotesAndUndo()
+{
+    std::vector<NoteEvent> original = {
+        makeNote(0.25, 0.75, 60, PIANO),
+        makeNote(0.5, 1.0, 48, BASS),
+    };
+    // Exactly representable at the six decimal places the saved format keeps.
+    original[0].amplitude = 0.5;
+    original[1].amplitude = 0.25;
+
+    std::vector<NoteEvent> accepted = original;
+    accepted.push_back(makeNote(1.5, 2.0, 64, PIANO));
+    accepted.back().amplitude = 0.75;
+
+    RegionRetry::History history;
+    history.reset(original);
+    history.commitAccepted(accepted);
+
+    // What the manager writes: the working notes in the legacy NOTES field, the immutable original
+    // and the optional undo level in the retry child.
+    const std::string working_json = RegionRetryState::notesToJson(history.getWorking());
+    const std::string original_json = RegionRetryState::notesToJson(history.getOriginal());
+    const std::string undo_json = RegionRetryState::notesToJson(history.getUndo()->notes);
+    const std::uint64_t undo_revision = history.getUndo()->revision;
+
+    const auto parsed_working = RegionRetryState::parseNotes(working_json, 10.0);
+    const auto parsed_original = RegionRetryState::parseNotes(original_json, 10.0);
+    const auto parsed_undo = RegionRetryState::parseNotes(undo_json, 10.0);
+    check(parsed_working.has_value() && parsed_original.has_value() && parsed_undo.has_value(),
+          "the saved retry session parses back");
+
+    RegionRetry::History restored;
+    restored.restore(*parsed_original,
+                     *parsed_working,
+                     RegionRetry::UndoSnapshot {*parsed_undo, undo_revision},
+                     history.getRevision());
+    check(sameNotes(restored.getWorking(), accepted), "restore keeps the accepted working notes");
+    check(restored.canUndo() && restored.getUndo()->notes.size() == original.size(),
+          "restore keeps the one-level undo snapshot");
+    check(restored.undo(), "the restored undo level applies");
+    check(sameNotes(restored.getWorking(), original), "undo restores the exact pre-accept working notes");
+    check(!restored.canUndo() && restored.getRevision() == 2, "undo consumes the one level and advances the revision");
+
+    // An older session has no retry child: its saved notes are both original and working.
+    RegionRetry::History old_session;
+    old_session.restore(*parsed_working, *parsed_working, std::nullopt, 0);
+    check(sameNotes(old_session.getWorking(), accepted) && !old_session.canUndo(),
+          "an old session opens without retry history or undo");
+
+    check(!RegionRetryState::parseNotes("not json", 10.0).has_value(),
+          "a malformed optional undo level is rejected without touching the accepted notes");
+}
+
+/**
+ * A runner that can be held open, so the tests control the window between start, cancel and
+ * completion instead of racing a fast job.
+ */
+class RetryRunnerHarness
+{
+public:
+    using RunStatus = RegionRetryController::RunStatus;
+
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool started = false;
+    bool release = false;
+    bool block = false;
+
+    RegionRetry::CropPlan seenCrop;
+    InstrumentPresetSettings::Settings seenSettings;
+    std::vector<msl::InstrumentGroup> seenGroups;
+
+    std::vector<NoteEvent> notesToReturn;
+    RunStatus status = RunStatus::Succeeded;
+    std::string error;
+
+    RunStatus run(const RegionRetry::CropPlan& inCrop,
+                  const InstrumentPresetSettings::Settings& inSettings,
+                  const std::vector<msl::InstrumentGroup>& inGroups,
+                  const std::atomic<bool>& inCancel,
+                  std::vector<NoteEvent>& outNotes,
+                  std::string& outError)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        seenCrop = inCrop;
+        seenSettings = inSettings;
+        seenGroups = inGroups;
+        started = true;
+        condition.notify_all();
+
+        if (block) {
+            condition.wait(lock, [this] { return release; });
+        }
+
+        lock.unlock();
+
+        if (inCancel.load()) {
+            return RunStatus::Cancelled;
+        }
+
+        outNotes = notesToReturn;
+        outError = error;
+        return status;
+    }
+
+    bool waitStarted(int inTimeoutMs = 3000)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        return condition.wait_for(
+            lock, std::chrono::milliseconds(inTimeoutMs), [this] { return started; });
+    }
+
+    void releaseNow()
+    {
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            release = true;
+        }
+        condition.notify_all();
+    }
+};
+
+bool waitForRetryState(RegionRetryController& inController,
+                       RegionRetryController::State inState,
+                       int inTimeoutMs = 3000)
+{
+    const int attempts = std::max(1, inTimeoutMs / 2);
+
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        inController.poll();
+
+        if (inController.getState() == inState) {
+            return true;
+        }
+
+        juce::Thread::sleep(2);
+    }
+
+    inController.poll();
+    return inController.getState() == inState;
+}
+
+bool waitForRetryWorker(RegionRetryController& inController, int inTimeoutMs = 3000)
+{
+    const int attempts = std::max(1, inTimeoutMs / 2);
+
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        inController.poll();
+
+        if (!inController.isWorkerActive()) {
+            return true;
+        }
+
+        juce::Thread::sleep(2);
+    }
+
+    inController.poll();
+    return !inController.isWorkerActive();
+}
+
+RegionRetry::CropPlan makeRetryCrop()
+{
+    return RegionRetry::planCrop({220.0006, 230.0006}, 5.0, 16000.0, 16000 * 240);
+}
+
+void testRetryControllerPublishesOffsetCandidateOnce()
+{
+    RegionRetryController controller;
+    RetryRunnerHarness harness;
+    harness.notesToReturn = {makeNote(10.0, 11.0, 60, PIANO)};
+
+    controller.setRunner(
+        [&harness](const RegionRetry::CropPlan& inCrop,
+                   const InstrumentPresetSettings::Settings& inSettings,
+                   const std::vector<msl::InstrumentGroup>& inGroups,
+                   const std::atomic<bool>& inCancel,
+                   std::vector<NoteEvent>& outNotes,
+                   std::string& outError) {
+            return harness.run(inCrop, inSettings, inGroups, inCancel, outNotes, outError);
+        });
+    controller.setProgressProvider([] { return 0.42; });
+
+    const RegionRetry::CropPlan crop = makeRetryCrop();
+    check(crop.valid, "the test crop is valid");
+
+    InstrumentPresetSettings::Settings settings;
+    settings.range.enabled = true;
+    settings.range.minimum = 40;
+    settings.range.maximum = 70;
+
+    std::string error;
+    check(controller.start(crop, settings, {msl::InstrumentGroup::AcousticPiano}, "Piano", 7, 3, &error),
+          "a valid crop starts a retry: " + error);
+    check(harness.waitStarted(), "the runner is invoked");
+    check(waitForRetryState(controller, RegionRetryController::State::Reviewing),
+          "a successful job publishes a candidate for review");
+    check(controller.getOutcome() == RegionRetryController::Outcome::None,
+          "a published candidate is not an acceptance or rejection");
+
+    const std::vector<NoteEvent>& candidate = controller.getCandidateSourceNotes();
+    check(candidate.size() == 1, "the candidate keeps the runner's notes");
+    check(std::abs(candidate[0].startTime - (crop.originSeconds + 10.0)) < 1e-9
+              && std::abs(candidate[0].endTime - (crop.originSeconds + 11.0)) < 1e-9,
+          "crop-local candidate times are offset by the sample origin exactly once");
+    check(controller.getAcceptedRevision() == 7 && controller.getSourceGeneration() == 3,
+          "the job remembers the accepted revision and source generation it started from");
+    check(controller.getSettings().range.enabled && controller.getGroups().size() == 1
+              && controller.getGroups()[0] == msl::InstrumentGroup::AcousticPiano,
+          "the job keeps the conditioning it was started with");
+    check(controller.getProgress() > 0.999, "a reviewed candidate reports full progress");
+
+    {
+        const std::lock_guard<std::mutex> lock(harness.mutex);
+        check(harness.seenCrop.firstSample == crop.firstSample
+                  && std::abs(harness.seenCrop.originSeconds - crop.originSeconds) < 1e-12,
+              "the runner sees the planned crop");
+        check(harness.seenGroups.size() == 1 && harness.seenGroups[0] == msl::InstrumentGroup::AcousticPiano,
+              "the runner sees the selected groups");
+        check(harness.seenSettings.range.enabled, "the runner sees the current range settings");
+    }
+
+    controller.markAccepted();
+    check(controller.getState() == RegionRetryController::State::Idle
+              && controller.getOutcome() == RegionRetryController::Outcome::Accepted
+              && controller.getCandidateSourceNotes().empty(),
+          "accepting consumes the candidate");
+}
+
+void testRetryControllerCancelDiscardsTheCandidate()
+{
+    RegionRetryController controller;
+    RetryRunnerHarness harness;
+    harness.block = true;
+    harness.notesToReturn = {makeNote(10.0, 11.0, 60, PIANO)};
+
+    controller.setRunner(
+        [&harness](const RegionRetry::CropPlan& inCrop,
+                   const InstrumentPresetSettings::Settings& inSettings,
+                   const std::vector<msl::InstrumentGroup>& inGroups,
+                   const std::atomic<bool>& inCancel,
+                   std::vector<NoteEvent>& outNotes,
+                   std::string& outError) {
+            return harness.run(inCrop, inSettings, inGroups, inCancel, outNotes, outError);
+        });
+
+    const RegionRetry::CropPlan crop = makeRetryCrop();
+    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, "", 1, 1),
+          "the gated retry starts");
+    check(harness.waitStarted(), "the gated runner starts");
+
+    controller.cancel();
+    check(controller.isCancelling(), "cancelling a running job is visible");
+    harness.releaseNow();
+    check(waitForRetryState(controller, RegionRetryController::State::Idle),
+          "a cancelled job settles back to idle");
+    check(controller.getOutcome() == RegionRetryController::Outcome::Cancelled,
+          "a cancelled job reports cancellation");
+    check(controller.getCandidateSourceNotes().empty(), "a cancelled job never publishes a candidate");
+    check(waitForRetryWorker(controller), "the cancelled worker is reaped");
+
+    harness.block = false;
+
+    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, "", 2, 1),
+          "a retry can start after cancellation");
+    check(waitForRetryState(controller, RegionRetryController::State::Reviewing),
+          "the next retry reaches review");
+
+    controller.cancel();
+    check(controller.getState() == RegionRetryController::State::Idle
+              && controller.getOutcome() == RegionRetryController::Outcome::Cancelled
+              && controller.getCandidateSourceNotes().empty(),
+          "cancelling a reviewed candidate discards it");
+}
+
+void testRetryControllerStaleCompletionIsIgnored()
+{
+    RegionRetryController controller;
+    RetryRunnerHarness harness;
+    harness.block = true;
+    harness.notesToReturn = {makeNote(10.0, 11.0, 60, PIANO)};
+
+    controller.setRunner(
+        [&harness](const RegionRetry::CropPlan& inCrop,
+                   const InstrumentPresetSettings::Settings& inSettings,
+                   const std::vector<msl::InstrumentGroup>& inGroups,
+                   const std::atomic<bool>& inCancel,
+                   std::vector<NoteEvent>& outNotes,
+                   std::string& outError) {
+            return harness.run(inCrop, inSettings, inGroups, inCancel, outNotes, outError);
+        });
+
+    const RegionRetry::CropPlan crop = makeRetryCrop();
+    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, "", 1, 1),
+          "the stale-completion job starts");
+    check(harness.waitStarted(), "the stale-completion runner starts");
+
+    controller.clear();
+    check(controller.getState() == RegionRetryController::State::Idle, "clear drops the running state");
+    check(controller.isWorkerActive(), "clear still tracks the settling worker");
+
+    std::string error;
+    check(!controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, "", 1, 1, &error),
+          "a new job is refused while the cleared worker is still settling: " + error);
+
+    harness.releaseNow();
+    check(waitForRetryWorker(controller), "the stale worker is reaped");
+    check(controller.getState() == RegionRetryController::State::Idle,
+          "the stale worker settles without changing state");
+    check(controller.getCandidateSourceNotes().empty(), "a stale completion never publishes a candidate");
+
+    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, "", 1, 1),
+          "a new job is allowed once the stale worker is gone");
+    check(waitForRetryState(controller, RegionRetryController::State::Reviewing),
+          "the new job is published normally");
+    controller.reject();
+    check(controller.getOutcome() == RegionRetryController::Outcome::Rejected,
+          "rejecting a reviewed candidate is recorded");
+}
+
+void testRetryControllerRejectsInvalidJobsAndCandidates()
+{
+    RegionRetryController controller;
+    RetryRunnerHarness harness;
+    const RegionRetry::CropPlan crop = makeRetryCrop();
+
+    std::string error;
+    check(!controller.start(crop, {}, {}, "", 0, 0, &error), "a retry without a runner is refused");
+
+    controller.setRunner(
+        [&harness](const RegionRetry::CropPlan& inCrop,
+                   const InstrumentPresetSettings::Settings& inSettings,
+                   const std::vector<msl::InstrumentGroup>& inGroups,
+                   const std::atomic<bool>& inCancel,
+                   std::vector<NoteEvent>& outNotes,
+                   std::string& outError) {
+            return harness.run(inCrop, inSettings, inGroups, inCancel, outNotes, outError);
+        });
+
+    RegionRetry::CropPlan invalid_crop;
+    check(!controller.start(invalid_crop, {}, {}, "", 0, 0, &error), "an invalid crop is refused");
+
+    harness.block = true;
+    check(controller.start(crop, {}, {}, "", 0, 0, &error), "the first job starts");
+    check(harness.waitStarted(), "the first runner starts");
+    check(!controller.start(crop, {}, {}, "", 0, 0, &error), "a second job is refused while one runs");
+    check(error.find("still") != std::string::npos, "the refusal explains the active worker");
+    harness.releaseNow();
+    check(waitForRetryState(controller, RegionRetryController::State::Reviewing),
+          "the first job still completes");
+    controller.reject();
+
+    harness.block = false;
+    harness.notesToReturn = {};
+    harness.status = RegionRetryController::RunStatus::Failed;
+    harness.error = "model failed";
+    check(controller.start(crop, {}, {}, "", 0, 0, &error), "a failing job starts");
+    check(waitForRetryState(controller, RegionRetryController::State::Idle),
+          "a failing job settles back to idle");
+    check(controller.getOutcome() == RegionRetryController::Outcome::Failed
+              && controller.getError().find("model failed") != std::string::npos,
+          "the runner's failure is reported");
+
+    NoteEvent invalid_note = makeNote(10.0, 11.0, 60, PIANO);
+    invalid_note.startTime = std::numeric_limits<double>::quiet_NaN();
+    harness.status = RegionRetryController::RunStatus::Succeeded;
+    harness.notesToReturn = {invalid_note};
+    check(controller.start(crop, {}, {}, "", 0, 0, &error), "an invalid candidate starts");
+    check(waitForRetryState(controller, RegionRetryController::State::Idle),
+          "an invalid candidate does not reach review");
+    check(controller.getOutcome() == RegionRetryController::Outcome::Failed,
+          "an invalid candidate is a failure");
+
+    harness.notesToReturn = {makeNote(21.0, 22.0, 60, PIANO)};
+    check(controller.start(crop, {}, {}, "", 0, 0, &error), "an out-of-crop candidate starts");
+    check(waitForRetryState(controller, RegionRetryController::State::Idle),
+          "a candidate note outside the crop is refused");
+    check(controller.getOutcome() == RegionRetryController::Outcome::Failed
+              && controller.getError().find("outside") != std::string::npos,
+          "the out-of-crop failure explains itself");
+
+    harness.notesToReturn = {makeNote(10.0, 11.0, 60, PIANO)};
+    check(controller.start(crop, {}, {}, "", 0, 0, &error), "a valid retry starts again");
+    check(waitForRetryState(controller, RegionRetryController::State::Reviewing),
+          "a valid candidate reaches review");
+    controller.fail("commit guard changed");
+    check(controller.getState() == RegionRetryController::State::Idle
+              && controller.getOutcome() == RegionRetryController::Outcome::Failed
+              && controller.getError() == "commit guard changed",
+          "a commit-time failure discards the candidate and keeps the reason");
+}
+
+// A retry changes only what is inside the selection. Everything REAPER receives has to be the same
+// before and after: the protected notes byte-identical, the leading silence, the shared origin, the
+// drum routing, the velocity, and the seconds-to-ticks conversion at 960 PPQ within a tick.
+void testExportedMidiAfterRetryKeepsProtectedNotesAndTiming()
+{
+    const double leading_silence = 0.4;
+    const double export_bpm = 120.0;
+    const RegionRetry::SourceInterval selection {5.0, 6.0};
+
+    std::vector<NoteEvent> baseline;
+    baseline.push_back(makeNote(1.0, 1.5, 60, PIANO)); // protected, before the selection
+    baseline.push_back(makeNote(4.7, 5.2, 64, PIANO)); // crosses the start: protected in full
+    baseline.push_back(makeNote(5.1, 5.6, 67, PIANO)); // inside: replaced
+    baseline.push_back(makeNote(6.3, 6.8, 72, BASS)); // protected, after the selection
+    baseline.push_back(makeNote(5.05, 5.1, 38, DRUMS)); // inside: replaced by the candidate
+
+    std::vector<NoteEvent> candidate;
+    NoteEvent inserted = makeNote(5.2, 5.8, 69, PIANO);
+    inserted.amplitude = 90.0 / 127.0; // a different velocity than makeNote's default
+    candidate.push_back(inserted);
+    candidate.push_back(makeNote(5.3, 5.35, 42, DRUMS));
+
+    const RegionRetry::Composition composition =
+        RegionRetry::compose(baseline, candidate, selection, {false, 0, 127}, 10.0);
+    check(composition.valid, "the retry composition is valid");
+    check(composition.protectedNotes.size() == 3, "three baseline notes stay protected");
+    check(composition.removedNotes.size() == 2, "the two contained notes are replaced");
+
+    RegionRetry::History history;
+    history.reset(baseline);
+    history.commitAccepted(composition.proposedRawNotes);
+
+    const juce::File out = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                               .getNonexistentChildFile("nn_midi_retry_export_test", ".mid", false);
+
+    MidiFileWriter writer;
+    check(writer.writeMidiFile(history.getWorking(), out, export_bpm, leading_silence, MidiOverflowMode::ReuseChannels),
+          "the accepted retry result exports");
+
+    juce::MidiFile midi;
+    {
+        juce::FileInputStream in(out);
+        check(in.openedOk(), "the retry export opens");
+        check(midi.readFrom(in), "the retry export parses");
+    }
+
+    check(midi.getTimeFormat() == 960, "the export keeps 960 ticks per quarter note");
+
+    const double ticks_per_second = export_bpm / 60.0 * 960.0;
+    const auto expected_ticks = [&](double inSeconds) { return (inSeconds + leading_silence) * ticks_per_second; };
+    const auto expected_velocity = [](double inAmplitude) { return static_cast<float>(inAmplitude); };
+
+    struct SeenNote {
+        int channel = -1;
+        double start_ticks = 0.0;
+        double end_ticks = 0.0;
+        double velocity = 0.0;
+    };
+    std::map<int, SeenNote> onsets; // pitch -> note, so a pitch's absence is also visible
+
+    for (int track_index = 0; track_index < midi.getNumTracks(); ++track_index) {
+        const juce::MidiMessageSequence* track = midi.getTrack(track_index);
+        for (int i = 0; i < track->getNumEvents(); ++i) {
+            const juce::MidiMessage message = track->getEventPointer(i)->message;
+            if (message.isNoteOn()) {
+                onsets[message.getNoteNumber()] =
+                    {message.getChannel(), message.getTimeStamp(), 0.0, message.getFloatVelocity()};
+            } else if (message.isNoteOff()) {
+                onsets[message.getNoteNumber()].end_ticks = message.getTimeStamp();
+            }
+        }
+    }
+
+    // Protected notes: exact onset/release within a tick and the unchanged velocity, on a melodic
+    // channel. 60 and 72 were never inside the selection; 64 crosses its start and must not move.
+    const auto check_protected = [&](int inPitch, int inProgram, double inStart, double inEnd) {
+        const auto it = onsets.find(inPitch);
+        check(it != onsets.end(), "a protected note is still exported");
+        if (it == onsets.end()) {
+            return;
+        }
+
+        check(std::abs(it->second.start_ticks - expected_ticks(inStart)) <= 1.0,
+              "the protected onset keeps the shared origin within a tick");
+        check(std::abs(it->second.end_ticks - expected_ticks(inEnd)) <= 1.0,
+              "the protected release keeps the shared origin within a tick");
+        check(std::abs(it->second.velocity - expected_velocity(100.0 / 127.0)) < 1.0f / 127.0f,
+              "the protected velocity is unchanged");
+        check(inProgram == DRUMS || it->second.channel >= 1, "melodic protected notes stay off the drum channel");
+    };
+
+    check_protected(60, PIANO, 1.0, 1.5);
+    check_protected(64, PIANO, 4.7, 5.2);
+    check_protected(72, BASS, 6.3, 6.8);
+
+    // Replaced content: the baseline notes are gone, the candidate notes are in.
+    check(onsets.find(67) == onsets.end(), "the replaced melodic note is not exported");
+    check(onsets.find(38) == onsets.end(), "the replaced drum hit is not exported");
+
+    const auto inserted_it = onsets.find(69);
+    check(inserted_it != onsets.end(), "the candidate melodic note is exported");
+    if (inserted_it != onsets.end()) {
+        check(std::abs(inserted_it->second.start_ticks - expected_ticks(5.2)) <= 1.0,
+              "the candidate onset keeps the shared origin within a tick");
+        check(std::abs(inserted_it->second.velocity - expected_velocity(90.0 / 127.0)) < 1.0f / 127.0f,
+              "the candidate velocity is exported, not the fixed 100");
+    }
+
+    const auto drum_it = onsets.find(42);
+    check(drum_it != onsets.end(), "the candidate drum hit is exported");
+    if (drum_it != onsets.end()) {
+        check(drum_it->second.channel == 10, "the drum hit stays on the GM drum channel");
+    }
+
+    out.deleteFile();
+}
+
 } // namespace
 
 /**
@@ -2472,6 +3403,23 @@ int main(int argc, char** argv)
     testExportedMidiUsesFilteredNotesAndKeepsTiming();
     testExportedMidiKeepsInstrumentTracksAndSharedOrigin();
     testTranscriptionResultNotification();
+
+    testRetryCropPlanIsSampleAccurateAndOriginMatched();
+    testRetryEligibilityIsConservativeAtBothEdges();
+    testRetryCompositionOwnsTheBoundaries();
+    testRetryCompositionRejectsBoundaryConflicts();
+    testRetryCompositionRejectsMergeSeams();
+    testRetryCompositionHandlesEmptyAndInvalidCandidates();
+    testRetryCompositionAppliesTheRangeAndKeepsDrums();
+    testRetryHistoryKeepsOneUndoLevel();
+    testRetryStateRoundTripsNotesAndProvenance();
+    testRetrySavedSessionRestoresWorkingNotesAndUndo();
+
+    testRetryControllerPublishesOffsetCandidateOnce();
+    testRetryControllerCancelDiscardsTheCandidate();
+    testRetryControllerStaleCompletionIsIgnored();
+    testRetryControllerRejectsInvalidJobsAndCandidates();
+    testExportedMidiAfterRetryKeepsProtectedNotesAndTiming();
 
     if (gFailures > 0) {
         std::printf("%d check(s) failed\n", gFailures);

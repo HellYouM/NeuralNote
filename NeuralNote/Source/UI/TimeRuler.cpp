@@ -42,10 +42,74 @@ void TimeRuler::setZoomLevel(double inZoomLevel)
     repaint();
 }
 
+void TimeRuler::mouseDown(const juce::MouseEvent& inEvent)
+{
+    if (!mProcessor->canPlay() || mProcessor->getState() != PopulatedAudioAndMidiRegions) {
+        return;
+    }
+
+    mDragging = true;
+    mAnchorTime = _timeAtX(inEvent.x);
+    _publishSelection(inEvent.x);
+}
+
+void TimeRuler::mouseDrag(const juce::MouseEvent& inEvent)
+{
+    if (!mDragging || inEvent.mods.isPopupMenu()) {
+        return;
+    }
+
+    _publishSelection(inEvent.x);
+}
+
+void TimeRuler::mouseUp(const juce::MouseEvent& inEvent)
+{
+    if (!mDragging) {
+        return;
+    }
+
+    mDragging = false;
+    _publishSelection(inEvent.x);
+}
+
+double TimeRuler::_timeAtX(int inX) const
+{
+    const double pixels_per_second = mBaseNumPixelsPerSecond * mZoomLevel;
+    const double duration = mProcessor->getSourceAudioManager()->getAudioSampleDuration();
+
+    return juce::jlimit(0.0, duration, static_cast<double>(inX) / pixels_per_second);
+}
+
+void TimeRuler::_publishSelection(int inX)
+{
+    if (onSelectionChanged == nullptr) {
+        return;
+    }
+
+    const double time = _timeAtX(inX);
+    onSelectionChanged(juce::jmin(mAnchorTime, time), juce::jmax(mAnchorTime, time));
+    repaint();
+}
+
 void TimeRuler::paint(juce::Graphics& g)
 {
     g.fillAll(nn::colours::bgPanel);
     nn::drawBottomBorder(g, getLocalBounds(), nn::colours::divSoft);
+
+    if (getSelection != nullptr) {
+        if (const auto selection = getSelection()) {
+            const double pixels_per_second = mBaseNumPixelsPerSecond * mZoomLevel;
+            const int left = static_cast<int>(std::floor(selection->first * pixels_per_second));
+            const int right = static_cast<int>(std::ceil(selection->second * pixels_per_second));
+
+            g.setColour(nn::colours::accent.withAlpha(0.12f));
+            g.fillRect(left, 0, juce::jmax(1, right - left), getHeight());
+
+            g.setColour(nn::colours::accent.withAlpha(0.65f));
+            g.fillRect(left, 0, 1, getHeight());
+            g.fillRect(right - 1, 0, 1, getHeight());
+        }
+    }
 
     if (!mProcessor->canPlay()) {
         return;

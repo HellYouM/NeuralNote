@@ -10,6 +10,9 @@
 
 #include <JuceHeader.h>
 #include "MuscriptorEngine.h"
+#include "RegionRetry.h"
+#include "RegionRetryController.h"
+#include "RegionRetryState.h"
 #include "TranscriptionConstants.h"
 #include "TranscriptionResult.h"
 
@@ -78,6 +81,55 @@ public:
      */
     void refreshPostProcessing();
 
+    /**
+     * Retry one selected passage without touching the accepted notes until the user accepts.
+     * Available on a finished transcription with no full-song or retry job in flight. The audio is
+     * copied, inference runs on a separate worker, and the candidate is reviewed with the current
+     * conditioning snapshot. Message thread.
+     */
+    bool startRegionRetry(const RegionRetry::SourceInterval& inSelection,
+                          double inContextSeconds,
+                          std::string* outError = nullptr);
+
+    /**
+     * As above with a retry-local instrument conditioning. Passing an empty list conditions on all
+     * instruments. The full-song selection on the state tree is not modified.
+     */
+    bool startRegionRetry(const RegionRetry::SourceInterval& inSelection,
+                          double inContextSeconds,
+                          const std::vector<msl::InstrumentGroup>& inGroups,
+                          std::string* outError = nullptr);
+
+    /** Stops a running retry or drops a candidate waiting for review. Message thread. */
+    void cancelRegionRetry();
+
+    /** Drops a reviewed candidate. No accepted note, range count or saved state changes. */
+    void rejectRegionRetry();
+
+    /**
+     * Commits a reviewed candidate as one transaction. `inConfirmEmptyRemoval` is the second
+     * confirmation for a candidate that removes every selected note.
+     * @return false with a reason for a stale request, changed settings or a failed composition;
+     *         the accepted notes and undo level are untouched.
+     */
+    bool acceptRegionRetry(bool inConfirmEmptyRemoval, std::string* outError = nullptr);
+
+    /** Restores the one-level undo snapshot. Refused while a retry is active. */
+    bool undoRegionRetry(std::string* outError = nullptr);
+
+    /** Auditions the candidate proposal or the accepted result. Mixer and export stay accepted. */
+    void setRegionRetryPreview(bool inCandidate);
+
+    bool canUndoRegionRetry() const;
+    bool isRegionRetryPreviewCandidate() const;
+    bool isRegionRetryActive() const;
+
+    RegionRetryController& getRegionRetryController();
+    const RegionRetryController& getRegionRetryController() const;
+
+    /** The composed replacement for the reviewed candidate; empty unless one is being reviewed. */
+    const RegionRetry::Composition& getRegionRetryComposition() const;
+
     void clear();
 
     /** @return The checkpoint the current transcription is from, running or finished. Message thread. */
@@ -122,6 +174,21 @@ private:
     /** Gives the synth a player for every instrument in the current notes. Message thread. */
     void _ensureSynthInstruments();
 
+    void _ensureSynthInstruments(const std::vector<NoteEvent>& inNotes);
+
+    /**
+     * Composes and validates the reviewed candidate against the accepted working notes. A failure
+     * discards the candidate with a boundary explanation rather than showing an inapplicable one.
+     */
+    void _validateReviewedRetryCandidate();
+
+    /** Revision, source generation, settings and groups still match the job's snapshot. */
+    bool _retryRequestStillCurrent(std::string& outError) const;
+
+    void _stopRetryPreview(bool inRestoreAccepted);
+
+    void _clearRetryState();
+
     /**
      * Catches up once the soundfont finishes loading, in case it was still loading the last time
      * _ensureSynthInstruments ran. It normally is not: a transcription takes minutes and the font
@@ -142,6 +209,19 @@ private:
     NeuralNoteAudioProcessor* mProcessor;
 
     MuscriptorEngine mMuscriptorEngine;
+
+    // Retry state. Declared after the engine so it is destroyed before it: the retry worker can
+    // still be inside transcribeToMIDI when the manager is torn down.
+    RegionRetryController mRetryController;
+    RegionRetry::History mRetryHistory;
+    RegionRetry::Composition mRetryComposition;
+    bool mRetryCompositionReady = false;
+    bool mRegionRetryPreviewCandidate = false;
+    std::optional<RegionRetryState::Provenance> mLastRetryProvenance;
+    std::atomic<bool> mRetryPending {false};
+    bool mResetEngineAfterRetry = false;
+    std::string mRetryDeviceLabel;
+    ModelSize mRetryModelSize = DEFAULT_MODEL_SIZE;
 
     // What the running job was launched with. Written by _launchJob and its callers before the job
     // is queued and read only by the job, so they need no synchronisation of their own.
@@ -175,12 +255,22 @@ private:
 
     // What createStateTree writes, copied because hosts can ask for the state from any thread. An
     // empty resume point means a finished transcription.
+    struct SavedRetryState {
+        std::string originalNotesJson;
+        std::string undoNotesJson;
+        bool hasUndo = false;
+        std::uint64_t undoRevision = 0;
+        std::uint64_t revision = 0;
+        std::string provenanceJson;
+    };
+
     struct SavedTranscription {
         std::vector<NoteEvent> notes;
         ModelSize modelSize;
         double finalizedThrough;
         std::string resumePoint;
         float resumeProgress;
+        std::optional<SavedRetryState> retry;
     };
 
     std::optional<SavedTranscription> mSavedTranscription;

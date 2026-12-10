@@ -75,6 +75,18 @@ public:
     AudioBuffer<float>& getDownsampledSourceAudioForTranscription();
 
     /**
+     * A bounded copy of the transcription-rate audio, for a job that must outlive an edit of the
+     * source. Empty when the range is outside the buffer.
+     */
+    AudioBuffer<float> createDownsampledCrop(int inFirstSample, int inNumSamples) const;
+
+    /**
+     * Increments whenever the source is replaced or cleared. A retry captures it to refuse a
+     * candidate made from audio that is no longer loaded.
+     */
+    std::uint64_t getSourceGeneration() const { return mSourceGeneration.load(); }
+
+    /**
      * Get source audio at current processor sample rate.
      * @return Reference to source audio buffer (recorded or loaded from file).
      */
@@ -190,6 +202,7 @@ private:
     std::atomic<unsigned long long> mNumSamplesAcquired = 0;
     std::atomic<unsigned long long> mNumSamplesAcquiredDown = 0;
     std::atomic<double> mDuration = 0.0;
+    std::atomic<std::uint64_t> mSourceGeneration = 0;
 
     String mDroppedFilename;
 

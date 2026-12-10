@@ -1,0 +1,68 @@
+//
+// Created by Damien Ronssin on 18.10.26.
+//
+
+#ifndef NN_REGIONRETRYSTATE_H
+#define NN_REGIONRETRYSTATE_H
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "NoteEvent.h"
+#include "RegionRetry.h"
+
+/**
+ * Small versioned representation of what a retry added to a session: the immutable original
+ * transcription, the one-level undo snapshot and the provenance of the last acceptance.
+ *
+ * The notes format here carries amplitude explicitly, unlike the older four-field transcription
+ * representation, so an undo level is exact even if the model's fixed amplitude ever changes. An
+ * unreadable optional history is ignored rather than allowed to invalidate the accepted notes.
+ */
+namespace RegionRetryState
+{
+inline constexpr int CURRENT_FORMAT_VERSION = 1;
+
+struct Provenance {
+    int formatVersion = CURRENT_FORMAT_VERSION;
+    double selectionStart = 0.0;
+    double selectionEnd = 0.0;
+    double requestedContextStart = 0.0;
+    double requestedContextEnd = 0.0;
+    double effectiveContextStart = 0.0;
+    double effectiveContextEnd = 0.0;
+    double originSeconds = 0.0;
+    std::vector<int> groups; // msl::InstrumentGroup values
+    std::string modelSize;
+    std::string device;
+    std::string profileLabel;
+    std::string sourceName;
+    std::string codeVersion;
+    std::size_t protectedCount = 0;
+    std::size_t removedCount = 0;
+    std::size_t insertedCount = 0;
+    std::size_t contextOnlyCount = 0;
+    std::size_t conflictCount = 0;
+    std::size_t derivedCount = 0;
+    std::size_t derivedExcludedCount = 0;
+    std::uint64_t acceptedRevision = 0;
+    double acceptedAtUnixMs = 0.0;
+
+    std::string serialize() const;
+    static std::optional<Provenance> parse(std::string_view inJson);
+};
+
+/** Five-field notes JSON: [start, end, pitch, program, amplitude], six decimal places. */
+std::string notesToJson(const std::vector<NoteEvent>& inNotes);
+
+/**
+ * Reads notesToJson. A note starting outside [0, inDuration] is dropped; the end is not bounded,
+ * because an open note at the end of the audio can extend past the last sample. Any malformed
+ * entry rejects the whole list.
+ */
+std::optional<std::vector<NoteEvent>> parseNotes(const std::string& inJson, double inDuration);
+} // namespace RegionRetryState
+
+#endif // NN_REGIONRETRYSTATE_H

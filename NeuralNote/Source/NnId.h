@@ -97,6 +97,21 @@ inline static Identifier ResumePointId = "RESUME_POINT";
 // The run's progress at the resume point, in [0, 1].
 inline static Identifier ResumeProgressId = "RESUME_PROGRESS";
 
+// Optional child of TRANSCRIPTION for the selected-passage retry history. The working notes stay in
+// TranscriptionNotesId so a reader that does not know this child still sees the accepted result.
+inline static Identifier RegionRetryStateId = "REGION_RETRY";
+
+inline static Identifier RegionRetryFormatVersionId = "FORMAT_VERSION";
+inline static Identifier RegionRetryRevisionId = "REVISION";
+inline static Identifier RegionRetryOriginalNotesId = "ORIGINAL_NOTES";
+inline static Identifier RegionRetryUndoNotesId = "UNDO_NOTES";
+inline static Identifier RegionRetryUndoRevisionId = "UNDO_REVISION";
+inline static Identifier RegionRetryProvenanceId = "PROVENANCE";
+
+// True when the session was saved while a retry was running or waiting for review. The candidate
+// itself is transient; on restore this only drives the explanation that it was not saved.
+inline static Identifier RegionRetryPendingTrialId = "PENDING_TRIAL";
+
 // To be set in this specific order
 const std::vector<std::pair<Identifier, var>> OrderedStatePropertiesWithDefault = {
     {ExportTempoId, 120.0},

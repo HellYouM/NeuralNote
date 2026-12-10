@@ -18,6 +18,7 @@ VisualizationPanel::VisualizationPanel(NeuralNoteAudioProcessor* processor)
     , mCombinedAudioMidiRegion(processor, mKeyboard)
     , mStatusBar(*processor)
     , mModelDownloadPanel(*processor)
+    , mRetryPanel(*processor)
 {
     addAndMakeVisible(mToolbar);
     addAndMakeVisible(mGutter);
@@ -55,6 +56,27 @@ VisualizationPanel::VisualizationPanel(NeuralNoteAudioProcessor* processor)
     mModelDownloadPanel.onInstalledModelsChanged = [this] { _layOutTranscribeButton(); };
     mModelDownloadPanel.onCloseRequested = [this] { setModelPanelOpen(false); };
     addChildComponent(mModelDownloadPanel);
+
+    // The ruler is the passage selector: a drag there sets the interval, and the strip both shades
+    // it there and follows the numeric fields back into it.
+    auto& ruler = mCombinedAudioMidiRegion.getTimeRuler();
+    ruler.onSelectionChanged = [this](double inStart, double inEnd) {
+        mRetryPanel.setSelection({inStart, inEnd});
+    };
+    ruler.getSelection = [this]() -> std::optional<std::pair<double, double>> {
+        if (!mRetryPanel.isVisible()) {
+            return std::nullopt;
+        }
+
+        const auto& selection = mRetryPanel.getSelection();
+        if (selection.end <= selection.start) {
+            return std::nullopt;
+        }
+
+        return std::make_pair(selection.start, selection.end);
+    };
+    mRetryPanel.onSelectionEdited = [this] { mCombinedAudioMidiRegion.getTimeRuler().repaint(); };
+    addChildComponent(mRetryPanel);
 
     mStatusBar.onVerticalZoomChange = [this](float inNorm) {
         mProcessor->getValueTree().setPropertyExcludingListener(this, NnId::VerticalZoomId, inNorm, nullptr);
@@ -147,6 +169,10 @@ void VisualizationPanel::resized()
     mToolbar.setBounds(bounds.removeFromTop(nn::metrics::toolbarHeight));
     mStatusBar.setBounds(bounds.removeFromBottom(nn::metrics::statusBarHeight));
 
+    if (mRetryPanel.isVisible()) {
+        mRetryPanel.setBounds(bounds.removeFromTop(RegionRetryPanel::getPanelHeight()));
+    }
+
     // The gutter and the keyboard sit outside the viewport, at the same width the waveform, ruler
     // and piano roll each reserve on their left. That is what aligns the three time axes.
     auto gutter_column = bounds.removeFromLeft(nn::metrics::timelineGutter);
@@ -229,6 +255,15 @@ void VisualizationPanel::updateEnablements()
     _layOutTranscribeButton();
 
     const State state = mProcessor->getState();
+
+    // The strip exists exactly where a retry can start: on a finished transcription. Everything
+    // before that has no accepted notes to compare against or to edit.
+    const bool retry_visible = state == PopulatedAudioAndMidiRegions;
+    if (retry_visible != mRetryPanel.isVisible()) {
+        mRetryPanel.setVisible(retry_visible);
+        resized();
+    }
+    mRetryPanel.updateEnablements();
 
     if (state != mPrevStateForRange) {
         // Every state change settles the view on what is actually there -- which is what closes the
