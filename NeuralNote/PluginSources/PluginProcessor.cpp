@@ -1,3 +1,5 @@
+// Modified by HellYouM for the NeuralNote fork.
+
 #include "BatchQueueController.h"
 #include "PluginProcessor.h"
 #include "PluginEditor.h"

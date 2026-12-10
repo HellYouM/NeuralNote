@@ -1,3 +1,5 @@
+// Modified by HellYouM for the NeuralNote fork.
+
 #include <JuceHeader.h>
 
 #include <algorithm>

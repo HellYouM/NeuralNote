@@ -1,3 +1,5 @@
+// Modified by HellYouM for the NeuralNote fork.
+
 //
 // Created by Damien Ronssin on 06.03.23.
 //

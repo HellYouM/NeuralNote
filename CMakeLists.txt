@@ -1,3 +1,5 @@
+# Modified by HellYouM for the NeuralNote fork.
+
 cmake_minimum_required(VERSION 3.24)
 project(NeuralNotePlugin VERSION 2.1.0)
 

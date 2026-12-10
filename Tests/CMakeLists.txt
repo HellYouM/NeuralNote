@@ -1,3 +1,5 @@
+# Modified by HellYouM for the NeuralNote fork.
+
 project(UnitTests VERSION 1.0)
 
 juce_add_console_app(${PROJECT_NAME} PRODUCT_NAME "Unit Tests")
