@@ -14,6 +14,9 @@
 #include <utility>
 #include <vector>
 
+#include "BatchJob.h"
+#include "BatchOutputs.h"
+#include "BatchQueueStore.h"
 #include "DynamicsEstimator.h"
 #include "InstrumentPreset.h"
 #include "InstrumentPresetSettings.h"
@@ -4063,6 +4066,361 @@ void testAmplitudePersistencePreservesZeroAndFullVelocity()
     check(DynamicsEstimator::velocityFromAmplitude(FIXED_NOTE_AMPLITUDE) == 100,
           "the fixed default still rounds to MIDI velocity 100");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Phase 6 batch schema, durable store and output transaction (pure layer).
+
+juce::File makeBatchTempDir()
+{
+    const juce::File dir =
+        juce::File::getSpecialLocation(juce::File::tempDirectory)
+            .getChildFile("nn_batch_" + juce::String(juce::Random::getSystemRandom().nextInt64()));
+    dir.createDirectory();
+    return dir;
+}
+
+BatchJob::Job makeTestBatchJob(const std::string& inId)
+{
+    BatchJob::Job job;
+    job.id = inId;
+    job.attemptCount = 1;
+    job.attemptId = BatchJob::makeAttemptId(inId, 1);
+    job.configurationRevision = 3;
+    job.source.path = "/tmp/nn_batch_source.wav";
+    job.source.sizeBytes = 4096;
+    job.source.modificationMs = 1234567;
+    job.source.contentHash = std::string(64, 'a');
+    job.source.durationSeconds = 12.5;
+    job.source.sampleRate = 44100.0;
+    job.configuration.workflow = BatchJob::Workflow::Mixed;
+    job.configuration.automatic = false;
+    job.configuration.groups = {0, 33};
+    job.configuration.profileId = "profile-1";
+    job.configuration.profileName = "Rock Band";
+    job.configuration.range.enabled = true;
+    job.configuration.range.minPitch = 28;
+    job.configuration.range.maxPitch = 96;
+    job.configuration.processing.mode = BatchJob::ProcessingMode::Off;
+    job.configuration.exportSettings.destinationDirectory = "/tmp/nn_batch_out";
+    job.configuration.exportSettings.baseName = "mix-one";
+    job.configuration.exportSettings.overflowMode = 1;
+    job.configuration.exportSettings.useSourceTempo = false;
+    job.configuration.exportSettings.exportTempo = 128.0;
+    job.configuration.inference.modelSize = ModelSize::Large;
+    job.configuration.inference.requestedDevice = "cpu";
+    job.state = BatchJob::State::Queued;
+    job.progress.phase = "queued";
+    job.progress.fraction = -1.0;
+    job.enqueuedAtUnixMs = 1000.0;
+    return job;
+}
+
+void testBatchJobRoundTripsAndFingerprints()
+{
+    const BatchJob::Job job = makeTestBatchJob("jobA");
+
+    std::string error;
+    check(job.valid(&error), "a well-formed job validates: " + error);
+
+    const std::string json = BatchJob::serialize(job);
+    const auto parsed = BatchJob::parse(json, &error);
+    check(parsed.has_value(), "a serialized job parses back: " + error);
+
+    if (parsed.has_value()) {
+        check(parsed->id == job.id, "the job id round-trips");
+        check(parsed->configuration == job.configuration, "the configuration round-trips whole");
+        check(parsed->configuration.groups == job.configuration.groups, "the conditioning groups round-trip in order");
+        check(parsed->source == job.source, "the source fingerprint round-trips");
+        check(parsed->configuration.inference.modelSize == ModelSize::Large, "the model size round-trips");
+        check(parsed->configuration.processing.mode == BatchJob::ProcessingMode::Off,
+              "processing stays off through a round-trip");
+        check(parsed->state == BatchJob::State::Queued && parsed->attemptCount == 1, "the lifecycle fields round-trip");
+    }
+
+    // The fingerprint covers what changes the model output or the export, not where the file lands.
+    const std::string base = job.configuration.fingerprint();
+    check(!base.empty(), "the configuration fingerprint is not empty");
+    check(base.size() == 64, "the fingerprint is a SHA-256 hex digest");
+
+    BatchJob::Job moved = makeTestBatchJob("jobA");
+    moved.configuration.exportSettings.baseName = "another-name";
+    moved.configuration.exportSettings.destinationDirectory = "/tmp/different";
+    moved.configuration.profileId = "profile-2";
+    moved.configuration.profileName = "Other";
+    check(moved.configuration.fingerprint() == base,
+          "destination, base name and profile provenance do not change the fingerprint");
+
+    BatchJob::Job conditioned = makeTestBatchJob("jobA");
+    conditioned.configuration.groups = {0, 1, 33};
+    check(conditioned.configuration.fingerprint() != base, "a changed conditioning set changes the fingerprint");
+
+    BatchJob::Job timing = makeTestBatchJob("jobA");
+    timing.configuration.processing = BatchJob::Processing::onsetTiming();
+    check(timing.configuration.fingerprint() != base, "enabling a proposal changes the fingerprint");
+
+    BatchJob::Job automatic = makeTestBatchJob("jobA");
+    automatic.configuration.automatic = true;
+    automatic.configuration.groups.clear();
+    check(automatic.configuration.fingerprint() != base, "an automatic selection fingerprints differently");
+}
+
+void testBatchJobValidationRejectsBadRecords()
+{
+    const auto rejects = [](BatchJob::Job inJob, const std::string& inWhat) {
+        std::string error;
+        check(!inJob.valid(&error) && !error.empty(), inWhat);
+    };
+
+    BatchJob::Job relative_source = makeTestBatchJob("jobA");
+    relative_source.source.path = "relative/source.wav";
+    rejects(relative_source, "a relative source path is rejected");
+
+    BatchJob::Job no_hash = makeTestBatchJob("jobA");
+    no_hash.source.contentHash = "abc";
+    rejects(no_hash, "a truncated content hash is rejected");
+
+    BatchJob::Job traversal = makeTestBatchJob("jobA");
+    traversal.configuration.exportSettings.baseName = "../escape";
+    rejects(traversal, "a base name with a traversal component is rejected");
+
+    BatchJob::Job separator = makeTestBatchJob("jobA");
+    separator.configuration.exportSettings.baseName = "sub/mix";
+    rejects(separator, "a base name with a separator is rejected");
+
+    BatchJob::Job relative_destination = makeTestBatchJob("jobA");
+    relative_destination.configuration.exportSettings.destinationDirectory = "out";
+    rejects(relative_destination, "a relative destination is rejected");
+
+    BatchJob::Job bad_range = makeTestBatchJob("jobA");
+    bad_range.configuration.range.minPitch = 100;
+    bad_range.configuration.range.maxPitch = 40;
+    rejects(bad_range, "an inverted melodic range is rejected");
+
+    BatchJob::Job automatic_with_groups = makeTestBatchJob("jobA");
+    automatic_with_groups.configuration.automatic = true;
+    rejects(automatic_with_groups, "an automatic configuration with explicit groups is rejected");
+
+    BatchJob::Job too_many_groups = makeTestBatchJob("jobA");
+    too_many_groups.configuration.groups.assign(BatchJob::MAX_GROUPS + 1, 0);
+    rejects(too_many_groups, "more instrument groups than the ceiling is rejected");
+
+    BatchJob::Job out_of_range_group = makeTestBatchJob("jobA");
+    out_of_range_group.configuration.groups = {msl::DRUM_PROGRAM + 1};
+    rejects(out_of_range_group, "an out-of-range instrument group is rejected");
+
+    BatchJob::Job bad_tempo = makeTestBatchJob("jobA");
+    bad_tempo.configuration.exportSettings.useSourceTempo = false;
+    bad_tempo.configuration.exportSettings.exportTempo = 0.0;
+    rejects(bad_tempo, "a non-positive explicit export tempo is rejected");
+
+    BatchJob::Job bad_dynamics = makeTestBatchJob("jobA");
+    bad_dynamics.configuration.processing = BatchJob::Processing::dynamics();
+    bad_dynamics.configuration.processing.minVelocity = 90;
+    bad_dynamics.configuration.processing.maxVelocity = 30;
+    rejects(bad_dynamics, "inverted velocity bounds are rejected");
+
+    BatchJob::Job bad_schema = makeTestBatchJob("jobA");
+    bad_schema.schemaVersion = BatchJob::CURRENT_SCHEMA_VERSION + 1;
+    rejects(bad_schema, "a future job schema version is rejected");
+
+    check(BatchJob::isSupportedSchemaVersion(1), "schema version 1 is supported");
+    check(!BatchJob::isSupportedSchemaVersion(0), "schema version 0 is rejected");
+    check(!BatchJob::isSupportedSchemaVersion(BatchJob::CURRENT_SCHEMA_VERSION + 1),
+          "an unknown future schema version is rejected");
+
+    check(BatchJob::isSafeBaseName("mix-one"), "a plain stem is a safe base name");
+    check(!BatchJob::isSafeBaseName(""), "an empty base name is unsafe");
+    check(!BatchJob::isSafeBaseName(".."), "a parent reference is an unsafe base name");
+    check(!BatchJob::isSafeBaseName("a/b"), "a separator makes a base name unsafe");
+    check(BatchJob::isSafeRelativeName("part/track.mid"), "a nested relative name is safe");
+    check(!BatchJob::isSafeRelativeName("/etc/passwd"), "an absolute relative name is unsafe");
+    check(!BatchJob::isSafeRelativeName("a/../../b"), "a traversal relative name is unsafe");
+    check(!BatchJob::isSafeRelativeName("C:/x"), "a drive-letter relative name is unsafe");
+
+    check(BatchJob::stateFromString("needs-attention") == BatchJob::State::NeedsAttention,
+          "the needs-attention state round-trips by name");
+    check(!BatchJob::stateFromString("made-up").has_value(), "an unknown state name is rejected");
+    check(BatchJob::isActiveState(BatchJob::State::Transcribing), "transcribing is an active state");
+    check(BatchJob::isTerminalState(BatchJob::State::Completed), "completed is a terminal state");
+    check(!BatchJob::isTerminalState(BatchJob::State::Queued), "queued is not a terminal state");
+    check(!BatchJob::isActiveState(BatchJob::State::NeedsAttention), "needs-attention is not an active state");
+}
+
+void testBatchQueueStoreSaveLoadAndRecovery()
+{
+    const juce::File dir = makeBatchTempDir();
+    const juce::File queue_file = dir.getChildFile("batch_queue.json");
+
+    BatchQueueStore::Document document;
+    document.schemaVersion = BatchQueueStore::CURRENT_DOCUMENT_VERSION;
+    document.queueRevision = 5;
+    document.dispatch = BatchQueueStore::Dispatch::Running;
+    document.jobs.push_back(makeTestBatchJob("jobA"));
+    document.jobs.push_back(makeTestBatchJob("jobB"));
+
+    const auto save_result = BatchQueueStore::save(queue_file, document);
+    check(save_result.ok, "a valid document saves: " + save_result.error.toStdString());
+
+    const auto loaded = BatchQueueStore::load(queue_file);
+    check(loaded.existed && loaded.readable, "the saved queue loads back");
+    check(!loaded.recoveredFromBackup, "a clean load is not a backup recovery");
+    check(loaded.document.schemaVersion == BatchQueueStore::CURRENT_DOCUMENT_VERSION, "the document version round-trips");
+    check(loaded.document.queueRevision == 5, "the queue revision round-trips");
+    check(loaded.document.dispatch == BatchQueueStore::Dispatch::Running, "the dispatch state round-trips");
+    check(loaded.document.jobs.size() == 2, "both jobs round-trip");
+    check(!loaded.document.jobs.empty() && loaded.document.jobs[0].id == "jobA", "the first job's id round-trips");
+
+    const auto missing = BatchQueueStore::load(dir.getChildFile("does_not_exist.json"));
+    check(!missing.existed && missing.readable, "a missing queue file is a valid empty queue");
+    check(missing.document.jobs.empty(), "a missing queue file yields no jobs");
+
+    // A second save keeps the previous readable file as a backup, so an interrupted write is recoverable.
+    BatchQueueStore::Document second = document;
+    second.queueRevision = 6;
+    const auto second_save = BatchQueueStore::save(queue_file, second);
+    check(second_save.ok, "a second save succeeds");
+    check(BatchQueueStore::backupFileFor(queue_file).existsAsFile(), "the previous queue is retained as a backup");
+
+    // Corrupt the main file; the backup should be recovered from and the corrupt file left in place.
+    queue_file.replaceWithText("{ this is not valid json", false, false);
+    const auto recovered = BatchQueueStore::load(queue_file);
+    check(recovered.readable && recovered.recoveredFromBackup, "a corrupt main file recovers from the backup");
+    check(recovered.document.jobs.size() == 2, "the recovered queue still holds the jobs");
+    check(queue_file.existsAsFile(), "the corrupt main file is preserved for inspection");
+
+    // A corrupt file with no usable backup is readable=false, and still not deleted.
+    const juce::File lone = dir.getChildFile("lone.json");
+    lone.replaceWithText("garbage", false, false);
+    const auto broken = BatchQueueStore::load(lone);
+    check(!broken.readable && !broken.error.isEmpty(), "a corrupt file with no backup reports unreadable");
+    check(lone.existsAsFile(), "an unrecoverable queue file is not deleted");
+
+    // Invalid documents are refused before anything is written.
+    BatchQueueStore::Document duplicates;
+    duplicates.jobs.push_back(makeTestBatchJob("same"));
+    duplicates.jobs.push_back(makeTestBatchJob("same"));
+    const auto refused = BatchQueueStore::save(dir.getChildFile("never.json"), duplicates);
+    check(!refused.ok && !refused.error.isEmpty(), "a document with duplicate job ids is refused");
+
+    dir.deleteRecursively();
+}
+
+void testBatchQueueStoreLockIsExclusive()
+{
+    const juce::File dir = makeBatchTempDir();
+    const juce::File queue_file = dir.getChildFile("batch_queue.json");
+
+    BatchQueueStore::QueueLock lock;
+
+    juce::String error;
+    check(lock.tryAcquire(queue_file, 500, error), "the queue lock can be acquired: " + error.toStdString());
+    check(lock.isHeld(), "the queue lock reports held after acquisition");
+    check(BatchQueueStore::lockFileFor(queue_file).existsAsFile(), "acquiring the lock creates its lock file");
+
+    lock.release();
+    check(!lock.isHeld(), "the queue lock reports released after release");
+
+    dir.deleteRecursively();
+}
+
+void testBatchOutputsValidateReserveAndManifest()
+{
+    const juce::File dir = makeBatchTempDir();
+
+    const std::vector<NoteEvent> notes = {
+        {0.0, 0.5, 60, 0.8, 0},
+        {0.5, 1.0, 64, 0.8, 0},
+        {0.25, 0.75, 36, 1.0, msl::DRUM_PROGRAM},
+    };
+
+    const juce::File midi = dir.getChildFile("mix-one-abc.mid");
+    MidiFileWriter writer;
+    check(writer.writeMidiFile(notes, midi, 120.0, 0.0, MidiOverflowMode::ReuseChannels), "the writer produces a MIDI file");
+
+    const auto summary = BatchOutputs::validateMidiFile(midi);
+    check(summary.valid, "a freshly written MIDI file validates: " + summary.error);
+    check(summary.noteCount == 3, "the validated file reports all three notes");
+    check(summary.maxEndSeconds > 0.0, "the validated file reports a last-note end time");
+
+    // A truncated file must fail validation, since the writer reopening is the whole point of it.
+    const juce::File truncated = dir.getChildFile("truncated.mid");
+    juce::MemoryBlock bytes;
+    midi.loadFileAsData(bytes);
+    truncated.replaceWithData(bytes.getData(), bytes.getSize() / 2);
+    const auto truncated_summary = BatchOutputs::validateMidiFile(truncated);
+    check(!truncated_summary.valid, "a truncated MIDI file fails validation");
+
+    const auto absent_summary = BatchOutputs::validateMidiFile(dir.getChildFile("missing.mid"));
+    check(!absent_summary.valid, "a missing MIDI file fails validation");
+
+    // Naming never returns an existing path, so an output is never silently overwritten.
+    const auto first = BatchOutputs::reserveUniqueName(dir, "mix-one", "abc", ".mid");
+    check(first.ok && !first.file.existsAsFile(), "the first reserved name does not already exist");
+    first.file.replaceWithText("placeholder");
+    const auto second = BatchOutputs::reserveUniqueName(dir, "mix-one", "abc", ".mid");
+    check(second.ok && second.file != first.file && !second.file.existsAsFile(),
+          "a second reservation avoids the first, so nothing is overwritten");
+    const auto unsafe = BatchOutputs::reserveUniqueName(dir, "../escape", "abc", ".mid");
+    check(!unsafe.ok, "an unsafe base name cannot be reserved");
+
+    check(BatchOutputs::stageFileFor(midi).getFileName() == "mix-one-abc.mid.part",
+          "the staging file carries the .part suffix");
+
+    check(BatchOutputs::isInside(dir, midi), "a file in the directory is inside it");
+    check(!BatchOutputs::isInside(dir, dir), "the directory is not inside itself");
+    check(BatchOutputs::sameFile(midi, midi), "a file is the same file as itself");
+    check(!BatchOutputs::sameFile(midi, truncated), "two different files are not the same file");
+
+    bool digest_ok = false;
+    const std::string digest = BatchOutputs::digestFile(midi, digest_ok);
+    check(digest_ok && digest.size() == 64, "the artifact digest is a SHA-256 hex string");
+    bool missing_digest_ok = true;
+    BatchOutputs::digestFile(dir.getChildFile("missing.mid"), missing_digest_ok);
+    check(!missing_digest_ok, "digesting a missing file reports failure");
+
+    BatchOutputs::Manifest manifest;
+    manifest.jobId = "jobA";
+    manifest.attemptId = BatchJob::makeAttemptId("jobA", 1);
+    manifest.sourcePath = "/tmp/nn_batch_source.wav";
+    manifest.sourceContentHash = std::string(64, 'b');
+    manifest.configurationFingerprint = makeTestBatchJob("jobA").configuration.fingerprint();
+    manifest.baseMidiName = "mix-one-abc.mid";
+    manifest.baseMidiDigest = digest;
+    manifest.baseMidiBytes = midi.getSize();
+    manifest.stateName = "fixture.state.xml";
+    manifest.stateDigest = std::string(64, 'c');
+    manifest.processingMode = "off";
+    manifest.zeroNotes = false;
+
+    const juce::File manifest_file = dir.getChildFile(BatchOutputs::manifestNameFor(manifest.baseMidiName));
+    std::string manifest_error;
+    check(BatchOutputs::writeManifest(manifest_file, manifest, &manifest_error),
+          "the completion manifest writes: " + manifest_error);
+
+    const auto read_back = BatchOutputs::readManifest(manifest_file, &manifest_error);
+    check(read_back.has_value(), "the manifest reads back: " + manifest_error);
+
+    if (read_back.has_value()) {
+        check(read_back->jobId == manifest.jobId && read_back->attemptId == manifest.attemptId,
+              "the manifest identity round-trips");
+        check(read_back->baseMidiName == manifest.baseMidiName && read_back->baseMidiDigest == manifest.baseMidiDigest,
+              "the base artifact identity round-trips");
+        check(read_back->zeroNotes == manifest.zeroNotes, "the zero-notes flag round-trips");
+    }
+
+    BatchOutputs::Manifest bad_manifest = manifest;
+    bad_manifest.baseMidiName = "../escape.mid";
+    check(!BatchOutputs::writeManifest(dir.getChildFile("bad.json"), bad_manifest, &manifest_error),
+          "a manifest with an unsafe artifact name is refused");
+
+    // An interrupted attempt leaves only a .part file; it is detected by prefix, not mistaken for output.
+    dir.getChildFile("mix-one-abc.mid.part").replaceWithText("partial");
+    const auto staged = BatchOutputs::stagedArtifacts(dir, "mix-one-abc");
+    check(staged.size() == 1 && staged[0].getFileName() == "mix-one-abc.mid.part",
+          "an interrupted attempt's staging file is detected by prefix");
+
+    dir.deleteRecursively();
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -4194,6 +4552,12 @@ int main(int argc, char** argv)
     testDynamicsFullMixSweepPreservesAndAbstains();
     testDynamicsFullMixAttributionAbstains();
     testAmplitudePersistencePreservesZeroAndFullVelocity();
+
+    testBatchJobRoundTripsAndFingerprints();
+    testBatchJobValidationRejectsBadRecords();
+    testBatchQueueStoreSaveLoadAndRecovery();
+    testBatchQueueStoreLockIsExclusive();
+    testBatchOutputsValidateReserveAndManifest();
 
     if (gFailures > 0) {
         std::printf("%d check(s) failed\n", gFailures);

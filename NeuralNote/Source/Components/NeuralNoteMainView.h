@@ -8,6 +8,7 @@
 #include <JuceHeader.h>
 
 #include "InstrumentMenu.h"
+#include "BatchPanel.h"
 #include "NnId.h"
 #include "PluginProcessor.h"
 #include "Sidebar.h"
@@ -58,6 +59,8 @@ private:
     void _setInstrumentMenuOpen(bool inIsOpen);
 
     NeuralNoteAudioProcessor& mProcessor;
+
+    std::unique_ptr<BatchPanel> mBatchPanel;
 
     State mPrevState = EmptyAudioAndMidiRegions;
 

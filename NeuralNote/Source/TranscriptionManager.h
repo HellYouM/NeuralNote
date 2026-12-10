@@ -47,6 +47,9 @@ public:
 
     /** Transcribes the loaded audio from the start. AudioLoaded only. Message thread. */
     void startTranscription();
+    void startBatchTranscription(ModelSize inModel, const ComputeDeviceChoice& inDevice);
+    bool isJobActive() const { return mJobActive.load() || mRetryController.isWorkerActive(); }
+    const std::string& getBatchError() const { return mBatchError; }
 
     /**
      * Continues a paused transcription where it stopped. Paused only. Tells the user instead when
@@ -211,6 +214,10 @@ public:
 private:
     /** Queues the job with mJob* set. Message thread. */
     void _launchJob();
+    void _startTranscription(std::optional<ModelSize> inModel, std::optional<ComputeDeviceChoice> inDevice);
+    bool mBatchMode = false;
+    std::optional<ComputeDeviceChoice> mBatchDevice;
+    std::string mBatchError;
 
     void _runModel();
 

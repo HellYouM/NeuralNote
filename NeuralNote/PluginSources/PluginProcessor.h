@@ -17,6 +17,7 @@
 #include "NnId.h"
 #include "NnLook.h"
 
+class BatchQueueController;
 class NeuralNoteMainView;
 class NeuralNoteEditor;
 
@@ -101,6 +102,7 @@ public:
     SourceAudioManager* getSourceAudioManager() const;
 
     Player* getPlayer() const;
+    BatchQueueController& getBatchQueueController();
 
     TranscriptionManager* getTranscriptionManager() const;
 
@@ -157,4 +159,5 @@ private:
     std::unique_ptr<Player> mPlayer;
     std::unique_ptr<TranscriptionManager> mTranscriptionManager;
     std::unique_ptr<InstrumentMixer> mInstrumentMixer;
+    std::unique_ptr<BatchQueueController> mBatchQueue;
 };

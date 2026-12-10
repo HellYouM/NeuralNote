@@ -1,7 +1,3 @@
-//
-// Created by Damien Ronssin on 17.10.26.
-//
-
 #include "TranscriptionResult.h"
 
 #include "NoteRangeFilter.h"

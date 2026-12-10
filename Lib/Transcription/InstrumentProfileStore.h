@@ -1,7 +1,3 @@
-//
-// Created by Damien Ronssin on 17.10.26.
-//
-
 #ifndef NN_INSTRUMENTPROFILESTORE_H
 #define NN_INSTRUMENTPROFILESTORE_H
 

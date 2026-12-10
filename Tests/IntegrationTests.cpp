@@ -1,6 +1,3 @@
-//
-// Created by Damien Ronssin on 18.10.26.
-//
 // Headless integration tests: a real NeuralNoteAudioProcessor, a real TranscriptionManager, a real
 // RegionRetryController and the real MIDI exporter, driven without the model and without a JUCE
 // message loop. UnitTests covers the pure rules; these tests close the manager/processor gap that
@@ -25,6 +22,12 @@
 #include "NnId.h"
 #include "SourceAudioManager.h"
 #include "TranscriptionManager.h"
+#include "BatchJob.h"
+#include "BatchOutputs.h"
+#include "BatchQueueController.h"
+#include "BatchTranscriptionAdapter.h"
+#include "InstrumentPresetState.h"
+#include "InstrumentSelection.h"
 #include "DynamicsEstimator.h"
 #include "RegionRetry.h"
 #include "RegionRetryController.h"
@@ -937,6 +940,676 @@ void testDynamicsThenTimingComposition()
     audio.deleteFile();
 }
 
+// ---------------------------------------------------------------------------------------------
+// Phase 6 production adapter: the queue's real seam to load, conditioning, run, export and state.
+
+BatchJob::Configuration makeBatchConfiguration(const juce::File& inDestination, const std::string& inBaseName)
+{
+    BatchJob::Configuration configuration;
+    configuration.workflow = BatchJob::Workflow::Mixed;
+    configuration.automatic = true;
+    configuration.exportSettings.destinationDirectory = inDestination.getFullPathName().toStdString();
+    configuration.exportSettings.baseName = inBaseName;
+    configuration.exportSettings.useSourceTempo = true;
+    return configuration;
+}
+
+juce::File batchOutDir()
+{
+    const juce::File dir = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("nn_batch_out");
+    dir.createDirectory();
+    return dir;
+}
+
+void testBatchAdapterInjectedRunExportsArrangement()
+{
+    NeuralNoteAudioProcessor processor;
+    const juce::File audio = writeMonoWav("nn_batch_adapter.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    check(audio != juce::File {}, "the batch adapter audio is written");
+
+    BatchTranscriptionAdapter adapter(processor);
+    adapter.setInferenceFunction(
+        [](const BatchJob::Configuration&, const juce::File&, const BatchTranscriptionAdapter::CancelQuery&,
+           std::vector<NoteEvent>& outNotes, std::string&) {
+            outNotes = baselineNotes();
+            return true;
+        });
+
+    const juce::File out_dir = batchOutDir();
+
+    std::string error;
+    check(adapter.loadSource(audio, &error), "the batch adapter loads the source: " + error);
+
+    const BatchJob::Configuration configuration = makeBatchConfiguration(out_dir, "batch-mix");
+    adapter.applyConfiguration(configuration);
+
+    check(adapter.startTranscription(configuration, nullptr, &error), "the injected run starts: " + error);
+    check(adapter.isFinished(), "the injected run finishes synchronously");
+    check(!adapter.isTranscribing(), "a finished injected run is not transcribing");
+    check(adapter.notes().size() == 4, "the injected arrangement has all four notes");
+    check(!adapter.hasZeroNotes(), "an arrangement with notes is not empty");
+
+    const juce::File midi = out_dir.getChildFile("batch-mix-out.mid");
+    check(adapter.exportMidi(midi, &error), "the arrangement exports to MIDI: " + error);
+
+    const auto summary = BatchOutputs::validateMidiFile(midi);
+    check(summary.valid, "the exported arrangement is a valid MIDI file: " + summary.error);
+    check(summary.noteCount == 4, "the exported arrangement carries every note");
+
+    const juce::File state = out_dir.getChildFile("batch-mix-out.state.xml");
+    check(adapter.writeStateFile(state, &error), "the arrangement state is written: " + error);
+    check(state.existsAsFile() && state.getSize() > 0, "the state file is non-empty");
+
+    // Save/reopen: the written state restores into a fresh processor over the same source.
+    NeuralNoteAudioProcessor reopened;
+    reopened.prepareToPlay(48000.0, 512);
+    check(reopened.getSourceAudioManager()->onFileDrop(audio), "the reopened processor loads the same source");
+
+    const auto xml = juce::XmlDocument::parse(state);
+    check(xml != nullptr, "the state file parses as XML");
+
+    if (xml != nullptr) {
+        const juce::ValueTree root = juce::ValueTree::fromXml(*xml);
+        reopened.getTranscriptionManager()->restoreFromStateTree(root);
+        check(reopened.getState() == PopulatedAudioAndMidiRegions, "the saved arrangement repopulates a fresh processor");
+        check(reopened.getTranscriptionManager()->getNoteEventVector().size() == 4,
+              "the reopened arrangement keeps its notes");
+    }
+
+    audio.deleteFile();
+    out_dir.deleteRecursively();
+}
+
+void testBatchAdapterInjectedCancellation()
+{
+    NeuralNoteAudioProcessor processor;
+    const juce::File audio = writeMonoWav("nn_batch_cancel.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+
+    bool observed_cancel = false;
+    BatchTranscriptionAdapter adapter(processor);
+    adapter.setInferenceFunction(
+        [&observed_cancel](const BatchJob::Configuration&, const juce::File&,
+                           const BatchTranscriptionAdapter::CancelQuery& inCancelled, std::vector<NoteEvent>& outNotes,
+                           std::string&) {
+            observed_cancel = inCancelled != nullptr && inCancelled();
+            outNotes = baselineNotes();
+            return false; // an empty reason is a cancellation, not a failure
+        });
+
+    const juce::File out_dir = batchOutDir();
+
+    std::string error;
+    check(adapter.loadSource(audio, &error), "the cancelling adapter loads the source: " + error);
+    adapter.applyConfiguration(makeBatchConfiguration(out_dir, "batch-cancel"));
+
+    check(!adapter.startTranscription(makeBatchConfiguration(out_dir, "batch-cancel"), [] { return true; }, &error),
+          "a cancelled injected run reports failure");
+    check(error.empty(), "a cancellation is not reported as an error");
+    check(observed_cancel, "the injected run sees the cancellation request");
+    check(!adapter.isFinished(), "a cancelled run leaves the processor unpopulated");
+    check(adapter.notes().empty(), "a cancelled run produces no notes");
+
+    audio.deleteFile();
+    out_dir.deleteRecursively();
+}
+
+void testBatchAdapterAppliesConditioningAndRange()
+{
+    NeuralNoteAudioProcessor processor;
+    const juce::File audio = writeMonoWav("nn_batch_condition.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+
+    BatchTranscriptionAdapter adapter(processor);
+    adapter.setInferenceFunction(
+        [](const BatchJob::Configuration& inConfiguration, const juce::File&,
+           const BatchTranscriptionAdapter::CancelQuery&, std::vector<NoteEvent>& outNotes, std::string&) {
+            // Stands in for the model's conditioning: emit only the requested instruments.
+            const bool piano = std::find(inConfiguration.groups.begin(), inConfiguration.groups.end(), PIANO)
+                               != inConfiguration.groups.end();
+
+            if (piano) {
+                outNotes.push_back(makeNote(0.200, 0.500, 60, PIANO));
+            }
+
+            outNotes.push_back(makeNote(0.900, 1.300, 30, PIANO));
+            outNotes.push_back(makeNote(1.500, 1.900, 72, GUITAR));
+            return true;
+        });
+
+    const juce::File out_dir = batchOutDir();
+
+    std::string error;
+    check(adapter.loadSource(audio, &error), "the conditioning adapter loads the source: " + error);
+
+    BatchJob::Configuration configuration = makeBatchConfiguration(out_dir, "batch-condition");
+    configuration.automatic = false;
+    configuration.groups = {PIANO};
+    configuration.range.enabled = true;
+    configuration.range.minPitch = 60;
+    configuration.range.maxPitch = 64;
+    adapter.applyConfiguration(configuration);
+
+    const auto groups = InstrumentSelection::get(processor.getValueTree());
+    check(groups.size() == 1 && static_cast<int>(groups.front()) == PIANO,
+          "the frozen conditioning is written to the live state");
+    const auto range = InstrumentPresetState::getRangeSettings(processor.getValueTree());
+    check(range.enabled && range.minimum == 60 && range.maximum == 64,
+          "the frozen melodic range is written to the live state");
+
+    check(adapter.startTranscription(configuration, nullptr, &error), "the conditioned run starts: " + error);
+    check(adapter.isFinished(), "the conditioned run finishes");
+
+    // The range filter runs in post-processing, exactly as the Export button sees it: 60 survives
+    // inside 60..64, 30 is below the range and 72 is above it.
+    check(adapter.notes().size() == 1, "the melodic range crops the exported arrangement");
+    check(!adapter.notes().empty() && adapter.notes().front().pitch == 60, "the surviving note is in range");
+    const auto stateFile = out_dir.getChildFile("conditioned.state.xml");
+    check(adapter.writeStateFile(stateFile, &error), "conditioned snapshot writes");
+    const auto xml = juce::XmlDocument::parse(stateFile);
+    check(xml != nullptr, "conditioned snapshot is XML");
+    if (xml) {
+        juce::MemoryBlock binary;
+        juce::AudioProcessor::copyXmlToBinary(*xml, binary);
+        NeuralNoteAudioProcessor reopened;
+        reopened.setStateInformation(binary.getData(), static_cast<int>(binary.getSize()));
+        const auto& reopenedNotes = reopened.getTranscriptionManager()->getNoteEventVector();
+        check(reopenedNotes.size() == 1 && reopenedNotes[0].pitch == 60,
+              "full processor restore retains source, frozen conditioning and range-filtered arrangement");
+        check(InstrumentSelection::get(reopened.getValueTree()) == groups, "conditioning survives state-file restore");
+    }
+
+    audio.deleteFile();
+    out_dir.deleteRecursively();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 6 sequential scheduler: ordering, one-at-a-time ownership, pause/stop/cancel/retry and the
+// durable queue. Every run goes through the production adapter with injected inference.
+
+juce::File batchQueueDir(const juce::String& inName)
+{
+    const juce::File dir = batchOutDir().getChildFile(inName);
+    dir.deleteRecursively();
+    dir.createDirectory();
+    return dir;
+}
+
+void pump(BatchQueueController& inController, int inTicks)
+{
+    for (int i = 0; i < inTicks; ++i) {
+        inController.timerCallback();
+    }
+}
+
+BatchJob::Job makeBatchQueueJob(const juce::File& inSource, const juce::File& inDestination, const std::string& inBaseName)
+{
+    BatchJob::Job job;
+    job.source.path = inSource.getFullPathName().toStdString();
+    job.configuration = makeBatchConfiguration(inDestination, inBaseName);
+    return job;
+}
+
+void testBatchControllerSequentialRunAndManifest()
+{
+    NeuralNoteAudioProcessor processor;
+    const juce::File dir = batchQueueDir("controller_seq");
+    const juce::File queue_file = dir.getChildFile("queue.json");
+
+    const juce::File audio_a = writeMonoWav("nn_batch_seq_a.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    const juce::File audio_b = writeMonoWav("nn_batch_seq_b.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+
+    BatchQueueController controller(processor, queue_file);
+
+    std::vector<std::string> run_order;
+    bool overlap = false;
+
+    controller.setInferenceFunction(
+        [&controller, &run_order, &overlap](const BatchJob::Configuration& inConfiguration, const juce::File& inSource,
+                                           const BatchTranscriptionAdapter::CancelQuery&, std::vector<NoteEvent>& outNotes,
+                                           std::string&) {
+            run_order.push_back(inSource.getFileName().toStdString());
+
+            // No other job may be mid-flight while this one runs (matched by base name, since a
+            // temp path can resolve differently to the fingerprint's canonical form). A job merely
+            // sitting in Queued is not in flight.
+            for (const BatchJob::Job& job: controller.document().jobs) {
+                const bool in_flight = job.state == BatchJob::State::Loading || job.state == BatchJob::State::Transcribing
+                                       || job.state == BatchJob::State::Proposing
+                                       || job.state == BatchJob::State::Exporting;
+
+                if (in_flight && job.configuration.exportSettings.baseName != inConfiguration.exportSettings.baseName) {
+                    overlap = true;
+                }
+            }
+
+            outNotes = baselineNotes();
+            return true;
+        });
+
+    std::string error;
+    check(controller.addJob(makeBatchQueueJob(audio_a, dir, "seq-one"), &error),
+          "the first job is enqueued: " + error);
+    check(controller.addJob(makeBatchQueueJob(audio_b, dir, "seq-two"), &error),
+          "the second job is enqueued: " + error);
+    check(controller.document().jobs.size() == 2, "the queue holds both jobs");
+
+    const std::string first_id = controller.document().jobs[0].id;
+
+    controller.startDispatch();
+    pump(controller, 200);
+
+    check(!overlap, "only one job owns the engine at a time");
+    check(run_order.size() == 2, "every job ran exactly once");
+    check(run_order.size() == 2 && run_order[0] == "nn_batch_seq_a.wav" && run_order[1] == "nn_batch_seq_b.wav",
+          "jobs ran in queue order");
+    check(controller.dispatch() == BatchQueueStore::Dispatch::Idle, "dispatch stops when the queue runs dry");
+    check(!controller.ownsEngine(), "no job owns the engine once the queue drained");
+
+    for (const BatchJob::Job& job: controller.document().jobs) {
+        check(job.state == BatchJob::State::Completed, "the job completed");
+        check(job.artifacts.completed, "a completed job has a completed artifact set");
+
+        const juce::File midi = dir.getChildFile(juce::String(job.artifacts.baseMidiName));
+        const auto summary = BatchOutputs::validateMidiFile(midi);
+        check(summary.valid, "the queued MIDI is a valid complete arrangement: " + summary.error);
+        check(summary.noteCount == 4, "the queued MIDI carries every note");
+
+        const juce::File manifest_file = dir.getChildFile(BatchOutputs::manifestNameFor(job.artifacts.baseMidiName));
+        std::string manifest_error;
+        const auto manifest = BatchOutputs::readManifest(manifest_file, &manifest_error);
+        check(manifest.has_value(), "the completion manifest is readable: " + manifest_error);
+        if (manifest.has_value()) {
+            check(manifest->jobId == job.id, "the manifest names its job");
+            check(manifest->attemptId == job.attemptId, "the manifest names its attempt");
+            check(manifest->baseMidiDigest == job.artifacts.baseMidiDigest, "the manifest digest matches the artifact");
+            const auto settings = juce::JSON::parse(juce::String(manifest->configurationJson));
+            check(settings.isObject() && settings["fingerprint"].toString().toStdString() == job.configuration.fingerprint(),
+                  "completion manifest retains frozen per-file settings independently of queue checkpoint");
+        }
+    }
+
+    // The durable queue round-trips, and restoring never auto-dispatches.
+    BatchQueueController reopened(processor, queue_file);
+    check(reopened.document().jobs.size() == 2, "the queue persisted both jobs");
+    check(reopened.dispatch() == BatchQueueStore::Dispatch::Idle, "a restored queue is idle");
+    check(reopened.findJob(first_id) != nullptr && reopened.findJob(first_id)->state == BatchJob::State::Completed,
+          "a completed job survives restore as completed");
+
+    pump(reopened, 5);
+    check(!reopened.ownsEngine(), "restoring the queue dispatches nothing on its own");
+
+    audio_a.deleteFile();
+    audio_b.deleteFile();
+    dir.deleteRecursively();
+}
+
+void testBatchControllerPauseThenResume()
+{
+    NeuralNoteAudioProcessor processor;
+    const juce::File dir = batchQueueDir("controller_pause");
+    const juce::File queue_file = dir.getChildFile("queue.json");
+
+    const juce::File audio_a = writeMonoWav("nn_batch_pause_a.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    const juce::File audio_b = writeMonoWav("nn_batch_pause_b.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+
+    BatchQueueController controller(processor, queue_file);
+    controller.setInferenceFunction(
+        [](const BatchJob::Configuration&, const juce::File&, const BatchTranscriptionAdapter::CancelQuery&,
+           std::vector<NoteEvent>& outNotes, std::string&) {
+            outNotes = baselineNotes();
+            return true;
+        });
+
+    std::string error;
+    check(controller.addJob(makeBatchQueueJob(audio_a, dir, "pause-one"), &error), "the first job is enqueued: " + error);
+    check(controller.addJob(makeBatchQueueJob(audio_b, dir, "pause-two"), &error), "the second job is enqueued: " + error);
+
+    controller.startDispatch();
+    pump(controller, 1); // the first job starts and begins transcribing
+    controller.pauseDispatch();
+
+    check(controller.document().jobs[0].state != BatchJob::State::Queued, "pausing does not strand the active job");
+    check(controller.document().jobs[1].state == BatchJob::State::Queued, "a paused queue starts no next job");
+
+    pump(controller, 50);
+    check(controller.document().jobs[0].state == BatchJob::State::Completed, "the active job settles normally after a pause");
+    check(controller.document().jobs[1].state == BatchJob::State::Queued, "the second job stays queued while paused");
+    check(controller.dispatch() == BatchQueueStore::Dispatch::Paused, "the queue reports itself paused");
+
+    controller.startDispatch();
+    pump(controller, 200);
+    check(controller.document().jobs[1].state == BatchJob::State::Completed, "resuming runs the remaining job");
+
+    audio_a.deleteFile();
+    audio_b.deleteFile();
+    dir.deleteRecursively();
+}
+
+void testBatchControllerCancelAtBoundaryAndRetryKeepsOutput()
+{
+    NeuralNoteAudioProcessor processor;
+    const juce::File dir = batchQueueDir("controller_cancel");
+    const juce::File queue_file = dir.getChildFile("queue.json");
+
+    const juce::File audio = writeMonoWav("nn_batch_cancel_job.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+
+    BatchQueueController controller(processor, queue_file);
+    controller.setInferenceFunction(
+        [](const BatchJob::Configuration&, const juce::File&, const BatchTranscriptionAdapter::CancelQuery&,
+           std::vector<NoteEvent>& outNotes, std::string&) {
+            outNotes = baselineNotes();
+            return true;
+        });
+
+    std::string error;
+    check(controller.addJob(makeBatchQueueJob(audio, dir, "cancel-job"), &error), "the job is enqueued: " + error);
+    const std::string job_id = controller.document().jobs[0].id;
+
+    // Cancellation before the manifest commits aborts the attempt and writes nothing.
+    controller.startDispatch();
+    pump(controller, 1); // starts and finishes inference; export has not run
+    controller.cancelCurrent();
+    pump(controller, 5);
+
+    const BatchJob::Job* cancelled = controller.findJob(job_id);
+    check(cancelled != nullptr && cancelled->state == BatchJob::State::Cancelled, "a cancelled attempt is cancelled");
+    check(cancelled != nullptr && !cancelled->artifacts.completed, "a cancelled attempt commits no artifact");
+    check(cancelled != nullptr && BatchOutputs::stagedArtifacts(dir, juce::String(cancelled->attemptId)).empty(),
+          "a cancelled attempt leaves no staging file");
+
+    // Retry runs a new attempt whose output name differs, so the earlier result is never overwritten.
+    check(controller.retry(job_id, &error), "the cancelled job retries: " + error);
+    const BatchJob::Job* retried = controller.findJob(job_id);
+    check(retried != nullptr && retried->attemptCount == 2, "a retry is a new attempt");
+    const std::string second_attempt = retried != nullptr ? retried->attemptId : std::string();
+
+    controller.startDispatch();
+    pump(controller, 200);
+
+    check(controller.findJob(job_id)->state == BatchJob::State::Completed, "the retry completes");
+
+    const std::string first_attempt_name = BatchJob::makeAttemptId(job_id, 1);
+    check(second_attempt != first_attempt_name, "the retry has a distinct attempt identity");
+
+    // Run once more from a clean, completed state: a further retry must add a new file, not replace.
+    const std::string midi_before = controller.findJob(job_id)->artifacts.baseMidiName;
+    check(controller.retry(job_id, &error), "a completed job can be re-run as a new attempt: " + error);
+    controller.startDispatch();
+    pump(controller, 200);
+
+    const std::string midi_after = controller.findJob(job_id)->artifacts.baseMidiName;
+    check(midi_after != midi_before, "a fresh attempt writes a different file name");
+    check(dir.getChildFile(juce::String(midi_before)).existsAsFile(), "the earlier successful output is preserved");
+
+    const int manifests = dir.findChildFiles(juce::File::findFiles, false, "*.manifest.json").size();
+
+    check(manifests == 2, "each published attempt has its own manifest");
+
+    audio.deleteFile();
+    dir.deleteRecursively();
+}
+
+void testBatchControllerStopQueueLeavesQueuedJobs()
+{
+    NeuralNoteAudioProcessor processor;
+    const juce::File dir = batchQueueDir("controller_stop");
+    const juce::File queue_file = dir.getChildFile("queue.json");
+
+    const juce::File audio_a = writeMonoWav("nn_batch_stop_a.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    const juce::File audio_b = writeMonoWav("nn_batch_stop_b.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    const juce::File audio_c = writeMonoWav("nn_batch_stop_c.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+
+    BatchQueueController controller(processor, queue_file);
+    controller.setInferenceFunction(
+        [](const BatchJob::Configuration&, const juce::File&, const BatchTranscriptionAdapter::CancelQuery&,
+           std::vector<NoteEvent>& outNotes, std::string&) {
+            outNotes = baselineNotes();
+            return true;
+        });
+
+    std::string error;
+    check(controller.addJob(makeBatchQueueJob(audio_a, dir, "stop-one"), &error), "the first job is enqueued: " + error);
+    check(controller.addJob(makeBatchQueueJob(audio_b, dir, "stop-two"), &error), "the second job is enqueued: " + error);
+    check(controller.addJob(makeBatchQueueJob(audio_c, dir, "stop-three"), &error), "the third job is enqueued: " + error);
+
+    controller.startDispatch();
+    pump(controller, 1); // the first job is active
+    controller.stopQueue();
+    pump(controller, 20);
+
+    check(controller.dispatch() == BatchQueueStore::Dispatch::Idle, "stopping the queue stops dispatch");
+    check(controller.document().jobs[0].state == BatchJob::State::Cancelled, "stopping the queue cancels the active job");
+    check(controller.document().jobs[1].state == BatchJob::State::Queued, "the second job is left untouched");
+    check(controller.document().jobs[2].state == BatchJob::State::Queued, "the third job is left untouched");
+    check(!controller.ownsEngine(), "stopping the queue releases the engine");
+
+    // Remove a queued job while stopped; it disappears from the durable document.
+    const std::string second_id = controller.document().jobs[1].id;
+    check(controller.removeJob(second_id, &error), "a queued job can be removed: " + error);
+    check(controller.findJob(second_id) == nullptr, "the removed job is gone");
+
+    audio_a.deleteFile();
+    audio_b.deleteFile();
+    audio_c.deleteFile();
+    dir.deleteRecursively();
+}
+
+
+// Phase 6 recovery, failure isolation and optional proposals, using the real processor.
+void installBatchFixture(BatchQueueController& queue, bool empty = false)
+{
+    queue.setInferenceFunction([empty](const BatchJob::Configuration&, const juce::File&,
+        const BatchTranscriptionAdapter::CancelQuery&, std::vector<NoteEvent>& notes, std::string&) {
+        if (!empty) notes = baselineNotes();
+        return true;
+    });
+}
+
+void testBatchRecoveryReconcilesManifestAndCorruption()
+{
+    NeuralNoteAudioProcessor processor;
+    const auto dir = batchQueueDir("recovery");
+    const auto file = dir.getChildFile("queue.json");
+    const auto audio = writeMonoWav("nn_batch_recovery.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    std::string id, error;
+    BatchQueueStore::Document completed;
+    {
+        BatchQueueController c(processor, file); installBatchFixture(c);
+        check(c.addJob(makeBatchQueueJob(audio, dir, "recover"), &error), "recovery job added");
+        c.startDispatch(); pump(c, 20); completed = c.document();
+        check(completed.jobs[0].state == BatchJob::State::Completed, "recovery fixture completed");
+        id = completed.jobs[0].id;
+    }
+    auto stale = completed;
+    stale.jobs[0].state = BatchJob::State::Exporting; stale.jobs[0].artifacts = {};
+    check(BatchQueueStore::save(file, stale).ok, "stale queue checkpoint seeded");
+    {
+        BatchQueueController c(processor, file); installBatchFixture(c);
+        check(c.findJob(id)->state == BatchJob::State::Completed, "valid manifest repairs stale checkpoint");
+        int runs = 0;
+        c.setInferenceFunction([&runs](const BatchJob::Configuration&, const juce::File&,
+            const BatchTranscriptionAdapter::CancelQuery&, std::vector<NoteEvent>&, std::string&) { ++runs; return true; });
+        c.startDispatch(); pump(c, 10);
+        check(runs == 0, "verified completed job is skipped");
+    }
+    const auto midi = dir.getChildFile(juce::String(completed.jobs[0].artifacts.baseMidiName));
+    midi.replaceWithText("truncated");
+    {
+        BatchQueueController c(processor, file);
+        check(c.findJob(id)->state == BatchJob::State::NeedsAttention, "corrupt completed MIDI requires attention");
+        check(!c.isDispatching(), "corrupt output never auto-dispatches");
+    }
+    auto interrupted = completed;
+    interrupted.jobs[0].state = BatchJob::State::Transcribing;
+    interrupted.jobs[0].attemptCount += 1;
+    interrupted.jobs[0].attemptId = BatchJob::makeAttemptId(id, interrupted.jobs[0].attemptCount);
+    interrupted.jobs[0].artifacts = {};
+    const auto orphan = dir.getChildFile(juce::String(interrupted.jobs[0].attemptId) + ".mid.part");
+    orphan.replaceWithText("incomplete");
+    check(BatchQueueStore::save(file, interrupted).ok, "interrupted checkpoint seeded");
+    {
+        BatchQueueController c(processor, file);
+        check(c.findJob(id)->state == BatchJob::State::NeedsAttention, "interrupted attempt is retryable, not complete");
+        check(!c.findJob(id)->warnings.empty(), "interrupted staging reported");
+        check(orphan.existsAsFile(), "orphan preserved without deleting unrelated content");
+    }
+    audio.deleteFile(); dir.deleteRecursively();
+}
+
+void testBatchInteractiveOwnershipAndQueueLock()
+{
+    NeuralNoteAudioProcessor processor;
+    const auto dir = batchQueueDir("ownership");
+    const auto audio = writeMonoWav("nn_batch_ownership.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    const auto file = dir.getChildFile("queue.json");
+    BatchQueueController first(processor, file); installBatchFixture(first);
+    std::string error;
+    check(first.addJob(makeBatchQueueJob(audio, dir, "owner"), &error), "ownership job queued");
+    check(processor.getSourceAudioManager()->onFileDrop(audio), "interactive audio loaded");
+    const auto generation = processor.getSourceAudioManager()->getSourceGeneration();
+    first.startDispatch(); pump(first, 2);
+    check(!first.isDispatching(), "batch refuses populated interactive source");
+    check(processor.getSourceAudioManager()->getSourceGeneration() == generation, "refusal preserves interactive source");
+    processor.clear(); first.startDispatch(); pump(first, 1);
+    NeuralNoteAudioProcessor other;
+    BatchQueueController second(other, file); installBatchFixture(second);
+    second.startDispatch(); pump(second, 1);
+    check(!second.isDispatching() && !second.lastError().empty(), "second owner cannot dispatch same queue");
+    first.stopAfterCurrent(); pump(first, 10);
+    check(!first.ownsEngine() && first.dispatch() == BatchQueueStore::Dispatch::Idle, "stop-after settles and releases ownership");
+    check(processor.getState() == EmptyAudioAndMidiRegions, "batch releases source buffers when done");
+    audio.deleteFile(); dir.deleteRecursively();
+}
+
+void testBatchFailuresEmptyAndFrozenSettings()
+{
+    NeuralNoteAudioProcessor processor;
+    const auto dir = batchQueueDir("failures");
+    const auto audio = writeMonoWav("nn_batch_failures.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    const auto changed = writeMonoWav("nn_batch_changed.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    const auto invalid = dir.getChildFile("invalid.wav"); invalid.replaceWithText("not a wav");
+    const auto blocker = dir.getChildFile("not-directory"); blocker.replaceWithText("file");
+    BatchQueueController c(processor, dir.getChildFile("queue.json")); installBatchFixture(c, true);
+    std::string error;
+    auto first = makeBatchQueueJob(audio, blocker.getChildFile("output"), "failed-output");
+    check(c.addJob(first, &error), "unwritable destination job queued for explicit execution failure");
+    auto second = makeBatchQueueJob(audio, dir, "empty"); second.configuration.exportSettings.exportTempo = 87.0;
+    second.configuration.exportSettings.useSourceTempo = false;
+    check(c.addJob(second, &error), "empty result job queued");
+    second.configuration.exportSettings.exportTempo = 200.0;
+    check(c.document().jobs[1].configuration.exportSettings.exportTempo < 88.0, "job settings captured by value");
+    check(c.addJob(makeBatchQueueJob(changed, dir, "changed"), &error), "source mutation job queued");
+    check(c.addJob(makeBatchQueueJob(invalid, dir, "invalid"), &error), "invalid WAV job queued");
+    changed.appendText("changed after enqueue");
+    c.startDispatch(); pump(c, 100);
+    check(c.document().jobs[0].state == BatchJob::State::Failed, "output filesystem failure isolated");
+    check(c.document().jobs[1].state == BatchJob::State::Completed && c.document().jobs[1].zeroNotes,
+          "zero-note result completes honestly after earlier failure");
+    check(c.document().jobs[2].state == BatchJob::State::NeedsAttention, "changed source not silently transcribed");
+    check(c.document().jobs[3].state == BatchJob::State::Failed, "bad audio fails without dialog");
+    const auto& result = c.document().jobs[1];
+    check(BatchOutputs::validateMidiFile(dir.getChildFile(juce::String(result.artifacts.baseMidiName))).valid,
+          "empty MIDI is structurally valid");
+    audio.deleteFile(); changed.deleteFile(); dir.deleteRecursively();
+}
+
+void testBatchOptionalProposalsPreserveBase()
+{
+    for (const auto mode : {BatchJob::ProcessingMode::OnsetTiming, BatchJob::ProcessingMode::Dynamics}) {
+        NeuralNoteAudioProcessor processor;
+        const auto dir = batchQueueDir(mode == BatchJob::ProcessingMode::Dynamics ? "proposal_dynamics" : "proposal_timing");
+        const auto audio = writeMonoWav(mode == BatchJob::ProcessingMode::Dynamics ? "nn_batch_dyn.wav" : "nn_batch_timing.wav",
+            mode == BatchJob::ProcessingMode::Dynamics ? makeDynamicsAudio() : makeStepAudio(TRUE_ONSET_SECONDS));
+        BatchQueueController c(processor, dir.getChildFile("queue.json"));
+        c.setInferenceFunction([](const BatchJob::Configuration&, const juce::File&,
+            const BatchTranscriptionAdapter::CancelQuery&, std::vector<NoteEvent>& notes, std::string&) {
+            notes = {makeNote(1.50, 1.8, 60), makeNote(2.0, 2.3, 64), makeNote(3.0, 3.3, 67)};
+            return true;
+        });
+        auto job = makeBatchQueueJob(audio, dir, "proposal");
+        job.configuration.processing.mode = mode;
+        std::string error;
+        check(c.addJob(job, &error), "proposal job queued: " + error);
+        c.startDispatch();
+        for (int i = 0; i < 1500 && (c.isDispatching() || c.ownsEngine()); ++i) {
+            c.timerCallback(); juce::Thread::sleep(2);
+        }
+        const auto& result = c.document().jobs[0];
+        check(result.state == BatchJob::State::Completed, "optional proposal job completes");
+        check(result.artifacts.hasBase() && result.artifacts.hasProposal() && result.artifacts.proposalUnaccepted,
+              "base and unaccepted proposal distinguished");
+        const auto base = BatchOutputs::validateMidiFile(dir.getChildFile(juce::String(result.artifacts.baseMidiName)));
+        const auto proposed = BatchOutputs::validateMidiFile(dir.getChildFile(juce::String(result.artifacts.proposalMidiName)));
+        check(base.valid && proposed.valid && base.noteCount == 3 && base.noteCount == proposed.noteCount,
+              "proposal preserves full arrangement note count");
+        const auto xml = juce::XmlDocument::parse(dir.getChildFile(juce::String(result.artifacts.stateName)));
+        check(xml != nullptr, "base recovery state readable");
+        if (xml) {
+            NeuralNoteAudioProcessor restored;
+            check(restored.getSourceAudioManager()->onFileDrop(audio), "recovery source loaded");
+            const auto saved = juce::ValueTree::fromXml(*xml);
+            const auto retry = saved.getChildWithName(NnId::TranscriptionId).getChildWithName(NnId::RegionRetryStateId);
+            const bool pendingNotice = static_cast<bool>(retry.getProperty(NnId::RegionRetryPendingTrialId, false));
+            check(!pendingNotice, "batch base snapshot contains no interactive pending-trial notice");
+            if (!pendingNotice) restored.getTranscriptionManager()->restoreFromStateTree(saved);
+            const auto& notes = restored.getTranscriptionManager()->getNoteEventVector();
+            check(notes.size() == 3 && std::abs(notes[0].startTime - 1.5) < 1.0e-6,
+                  "saved base state never accepts optional onset proposal");
+            check(notes.size() == 3 && std::abs(notes[0].amplitude - FIXED_NOTE_AMPLITUDE) < 1.0e-6,
+                  "saved base state never accepts dynamics proposal");
+        }
+        audio.deleteFile(); dir.deleteRecursively();
+    }
+}
+
+void testBatchCorruptStoreAndWriteFailureAreVisible()
+{
+    NeuralNoteAudioProcessor processor;
+    const auto dir = batchQueueDir("corrupt-store");
+    const auto file = dir.getChildFile("queue.json"); file.replaceWithText("{corrupt");
+    const auto audio = writeMonoWav("nn_batch_badstore.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    {
+        BatchQueueController c(processor, file); installBatchFixture(c);
+        std::string error;
+        check(!c.addJob(makeBatchQueueJob(audio, dir, "refused"), &error), "corrupt queue blocks mutation");
+        c.startDispatch(); check(!c.isDispatching(), "corrupt queue refuses dispatch");
+        check(file.loadFileAsString() == "{corrupt", "corrupt document is preserved");
+    }
+    const auto parent = dir.getChildFile("file-parent"); parent.replaceWithText("not a directory");
+    {
+        BatchQueueController c(processor, parent.getChildFile("queue.json")); installBatchFixture(c);
+        std::string error;
+        check(!c.addJob(makeBatchQueueJob(audio, dir, "refused"), &error), "queue write failure reported at enqueue");
+        check(!c.lastError().empty(), "queue filesystem failure visible");
+    }
+    audio.deleteFile(); dir.deleteRecursively();
+}
+
+
+void testBatchProposalFailureKeepsBaseAndCancelSettlesWorker()
+{
+    NeuralNoteAudioProcessor processor;
+    const auto dir = batchQueueDir("proposal-failure");
+    const auto audio = writeMonoWav("nn_batch_proposal_failure.wav", makeStepAudio(TRUE_ONSET_SECONDS));
+    BatchQueueController c(processor, dir.getChildFile("queue.json")); installBatchFixture(c);
+    auto job = makeBatchQueueJob(audio, dir, "failure");
+    job.configuration.processing = BatchJob::Processing::onsetTiming();
+    std::string error;
+    check(c.addJob(job, &error), "proposal failure fixture queued");
+    c.startDispatch(); pump(c, 2);
+    check(c.document().jobs[0].state == BatchJob::State::Proposing, "proposal is a separate stage");
+    processor.getTranscriptionManager()->cancelRegionRetry();
+    for (int i = 0; i < 1000 && (c.isDispatching() || c.ownsEngine()); ++i) {
+        c.timerCallback(); juce::Thread::sleep(2);
+    }
+    const auto& result = c.document().jobs[0];
+    check(result.state == BatchJob::State::NeedsAttention && result.artifacts.hasBase(),
+          "failed requested proposal keeps validated base and needs attention");
+    check(!result.artifacts.hasProposal(), "failed proposal is never promoted or labelled successful");
+    check(BatchOutputs::validateMidiFile(dir.getChildFile(juce::String(result.artifacts.baseMidiName))).valid,
+          "base MIDI remains readable after proposal cancellation");
+    audio.deleteFile(); dir.deleteRecursively();
+}
+
 int main(int, char**)
 {
     const juce::ScopedJuceInitialiser_GUI juce_init;
@@ -950,6 +1623,21 @@ int main(int, char**)
     testDynamicsFullMixTransaction();
     testTimingThenDynamicsComposition();
     testDynamicsThenTimingComposition();
+
+    testBatchAdapterInjectedRunExportsArrangement();
+    testBatchAdapterInjectedCancellation();
+    testBatchAdapterAppliesConditioningAndRange();
+
+    testBatchControllerSequentialRunAndManifest();
+    testBatchControllerPauseThenResume();
+    testBatchControllerCancelAtBoundaryAndRetryKeepsOutput();
+    testBatchControllerStopQueueLeavesQueuedJobs();
+    testBatchRecoveryReconcilesManifestAndCorruption();
+    testBatchInteractiveOwnershipAndQueueLock();
+    testBatchFailuresEmptyAndFrozenSettings();
+    testBatchOptionalProposalsPreserveBase();
+    testBatchCorruptStoreAndWriteFailureAreVisible();
+    testBatchProposalFailureKeepsBaseAndCancelSettlesWorker();
 
     if (gFailures > 0) {
         std::cout << gFailures << " check(s) failed" << std::endl;

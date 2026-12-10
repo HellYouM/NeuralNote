@@ -1,7 +1,3 @@
-//
-// Created by Damien Ronssin on 17.10.26.
-//
-
 #ifndef NN_TRANSCRIPTIONRESULT_H
 #define NN_TRANSCRIPTIONRESULT_H
 

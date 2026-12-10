@@ -105,6 +105,7 @@ void NeuralNoteMainView::resized()
                             460 - nn::metrics::menuPadX,
                             nn::metrics::menuRowHeight);
 
+    if (mBatchPanel) mBatchPanel->setBounds(getLocalBounds());
     mInstrumentMenu.setBounds(getLocalBounds());
     mInstrumentMenu.setPanelAnchor(mSidebar.getPosition() + mSidebar.getMenuAnchor());
 }
@@ -160,6 +161,7 @@ void NeuralNoteMainView::clear()
 
 bool NeuralNoteMainView::keyPressed(const KeyPress& key)
 {
+    if (mBatchPanel && mBatchPanel->isVisible()) return true;
     if (key == KeyPress(KeyPress::spaceKey, ModifierKeys::shiftModifier, 0)) {
         mTopBar.getBackButton().triggerClick();
         return true;
@@ -235,6 +237,20 @@ void NeuralNoteMainView::_buildSettingsMenu()
     mSettingsMenuItemsShouldBeEnabled.clear();
 
     int item_id = 0;
+
+    if (mProcessor.wrapperType == juce::AudioProcessor::wrapperType_Standalone) {
+        mSettingsMenu->addItem("Batch processing...", true, false, [this] {
+            if (!mBatchPanel) {
+                mBatchPanel = std::make_unique<BatchPanel>(mProcessor);
+                addChildComponent(*mBatchPanel);
+                mBatchPanel->onClose = [this] { mBatchPanel->setVisible(false); };
+            }
+            mBatchPanel->setBounds(getLocalBounds());
+            mBatchPanel->setVisible(true); mBatchPanel->toFront(true);
+        });
+        mSettingsMenu->addSeparator();
+    }
+
 
     // Applies from the next transcription: the model is loaded per run.
     PopupMenu device_menu;

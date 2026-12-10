@@ -1,7 +1,3 @@
-//
-// Created by Damien Ronssin on 18.10.26.
-//
-
 #include "TimingRefinement.h"
 
 #include <algorithm>

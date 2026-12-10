@@ -1,7 +1,3 @@
-//
-// Created by Damien Ronssin on 16.10.26.
-//
-
 #include "InstrumentPresetSettings.h"
 
 #include <cmath>

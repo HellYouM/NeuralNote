@@ -1,7 +1,3 @@
-//
-// Created by Damien Ronssin on 18.10.26.
-//
-
 #ifndef NN_REGIONRETRY_H
 #define NN_REGIONRETRY_H
 

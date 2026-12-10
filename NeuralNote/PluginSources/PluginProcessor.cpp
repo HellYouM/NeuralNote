@@ -1,3 +1,4 @@
+#include "BatchQueueController.h"
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "InstrumentPresetState.h"
@@ -253,4 +254,10 @@ void NeuralNoteAudioProcessor::_updateValueTree(const ValueTree& inNewState)
 AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new NeuralNoteAudioProcessor();
+}
+
+BatchQueueController& NeuralNoteAudioProcessor::getBatchQueueController()
+{
+    if (!mBatchQueue) mBatchQueue = std::make_unique<BatchQueueController>(*this);
+    return *mBatchQueue;
 }

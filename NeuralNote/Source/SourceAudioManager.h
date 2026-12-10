@@ -57,7 +57,7 @@ public:
      * @param inFile Audio file to load
      * @return Whether audio file load was successful
      */
-    bool onFileDrop(const File& inFile);
+    bool onFileDrop(const File& inFile, bool inShowErrors = true);
 
     /**
      * Stop recording if needed and then reset/clear everything owned by this class.

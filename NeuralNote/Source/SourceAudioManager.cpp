@@ -286,7 +286,7 @@ void SourceAudioManager::stopRecording()
     mProcessor->setStateToAudioLoaded();
 }
 
-bool SourceAudioManager::onFileDrop(const File& inFile)
+bool SourceAudioManager::onFileDrop(const File& inFile, bool inShowErrors)
 {
     const State state = mProcessor->getState();
 
@@ -299,7 +299,7 @@ bool SourceAudioManager::onFileDrop(const File& inFile)
             mProcessor->clear();
             NnLogger::write(NnLogger::Level::Warning,
                             "SourceAudioManager: Could not load the audio file (" + inFile.getFileExtension() + ").");
-            NativeMessageBox::showMessageBoxAsync(
+            if (inShowErrors) NativeMessageBox::showMessageBoxAsync(
                 MessageBoxIconType::NoIcon,
                 "Could not load the audio file.",
                 "Check your file format (Accepted formats: .wav, .aiff, .flac, .mp3, .ogg).");

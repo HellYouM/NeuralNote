@@ -1,7 +1,3 @@
-//
-// Created by Damien Ronssin on 16.10.26.
-//
-
 #ifndef NN_INSTRUMENTPRESETSETTINGS_H
 #define NN_INSTRUMENTPRESETSETTINGS_H
 

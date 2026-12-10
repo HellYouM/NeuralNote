@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "queueRevision": 1,
+  "dispatch": "idle",
+  "jobs": [
+    {
+      "id": "job-synthetic-example",
+      "schemaVersion": 1,
+      "attemptCount": 1,
+      "attemptId": "job-synthetic-example-attempt-1",
+      "configurationRevision": 1,
+      "state": "queued",
+      "zeroNotes": false,
+      "musicalReview": "unreviewed",
+      "progress": {
+        "phase": "queued",
+        "fraction": -1.0
+      },
+      "source": {
+        "path": "/tmp/neuralnote-batch-example/synthetic.wav",
+        "sizeBytes": 128044,
+        "modificationMs": 1,
+        "contentHash": "0000000000000000000000000000000000000000000000000000000000000000",
+        "durationSeconds": 4.0,
+        "sampleRate": 16000.0
+      },
+      "configuration": {
+        "schemaVersion": 1,
+        "workflow": "mixed",
+        "automatic": true,
+        "groups": [],
+        "profileId": "",
+        "profileName": "Automatic",
+        "range": {
+          "enabled": false,
+          "minPitch": 0,
+          "maxPitch": 127
+        },
+        "processing": {
+          "mode": "off",
+          "maxDisplacementSeconds": 0.1,
+          "minConfidence": 0.3,
+          "strength": 1.0,
+          "minVelocity": 20,
+          "maxVelocity": 120
+        },
+        "export": {
+          "destinationDirectory": "/tmp/neuralnote-batch-example/output",
+          "baseName": "synthetic-example",
+          "overflowMode": 0,
+          "useSourceTempo": true,
+          "exportTempo": 120.0
+        },
+        "inference": {
+          "modelSize": "medium",
+          "requestedDevice": "EXAMPLE-DEVICE",
+          "modelDigest": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      },
+      "artifacts": {},
+      "warnings": [],
+      "errors": [],
+      "codeFingerprint": "SYNTHETIC EXAMPLE ONLY",
+      "enqueuedAtUnixMs": 1,
+      "settledAtUnixMs": 0
+    }
+  ]
+}

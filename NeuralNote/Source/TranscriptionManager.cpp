@@ -271,6 +271,7 @@ void TranscriptionManager::_handleFinishedJob()
 
     // Read before clearTranscription(), which resets the engine and with it the message.
     const String reason = mMuscriptorEngine.getLastErrorMessage();
+    if (mBatchMode) mBatchError = reason.isEmpty() ? "Inference failed or was cancelled" : reason.toStdString();
     bool keep = !mDiscardOnStop && mJobOutcome != Outcome::CannotResume;
 
     if (keep) {
@@ -292,7 +293,7 @@ void TranscriptionManager::_handleFinishedJob()
         mProcessor->clearTranscription();
     }
 
-    if (mJobOutcome == Outcome::Failed) {
+    if (mJobOutcome == Outcome::Failed && !mBatchMode) {
         String message = reason.isEmpty() ? String("The transcription model could not be loaded or run.")
                                           : "The transcription model could not be loaded or run: " + reason + ".";
 
@@ -303,7 +304,7 @@ void TranscriptionManager::_handleFinishedJob()
         NativeMessageBox::showMessageBoxAsync(MessageBoxIconType::NoIcon, "Transcription failed.", message);
     }
 
-    if (mJobOutcome == Outcome::CannotResume) {
+    if (mJobOutcome == Outcome::CannotResume && !mBatchMode) {
         NativeMessageBox::showMessageBoxAsync(MessageBoxIconType::NoIcon,
                                               "Transcription could not be resumed.",
                                               "The paused transcription does not match the loaded audio. "
@@ -1445,6 +1446,17 @@ void TranscriptionManager::clear()
 
 void TranscriptionManager::startTranscription()
 {
+    _startTranscription(std::nullopt, std::nullopt);
+}
+
+void TranscriptionManager::startBatchTranscription(ModelSize inModel, const ComputeDeviceChoice& inDevice)
+{
+    _startTranscription(inModel, inDevice);
+}
+
+void TranscriptionManager::_startTranscription(std::optional<ModelSize> inModel,
+                                               std::optional<ComputeDeviceChoice> inDevice)
+{
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
 
     // The Transcribe button only hides on the next timer tick, so a second click can arrive while
@@ -1459,7 +1471,12 @@ void TranscriptionManager::startTranscription()
 
     // The stored size is a preference: when that checkpoint is missing and another is there, the
     // run uses the one that is there.
-    const std::optional<ModelSize> model_size = NNFileUtils::getInstalledModelSize(NnGlobalSettings::getModelSize());
+    mBatchMode = inModel.has_value();
+    mBatchDevice = inDevice;
+    mBatchError.clear();
+    const std::optional<ModelSize> model_size = inModel.has_value()
+        ? (NNFileUtils::isModelInstalled(*inModel) ? inModel : std::nullopt)
+        : NNFileUtils::getInstalledModelSize(NnGlobalSettings::getModelSize());
 
     // The checkpoint went since the button was shown. The model panel's next poll replaces the button.
     if (!model_size.has_value()) {
@@ -1494,6 +1511,8 @@ void TranscriptionManager::startTranscription()
 
 void TranscriptionManager::resumeTranscription()
 {
+    mBatchMode = false;
+    mBatchDevice.reset();
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
 
     if (mProcessor->getState() != Paused || mJobActive.load() || mResumePoint.empty()
@@ -1537,7 +1556,7 @@ void TranscriptionManager::_launchJob()
     // thread. The job only ever sees the copy. It cannot change while a transcription exists, so a
     // resumed run gets the selection its resume point was made with.
     mJobInstruments = InstrumentSelection::get(mProcessor->getValueTree());
-    mJobDevice = NnGlobalSettings::getComputeDevice();
+    mJobDevice = mBatchDevice.value_or(NnGlobalSettings::getComputeDevice());
 
     NnLogger::write(
         NnLogger::Level::Info,

@@ -1,7 +1,3 @@
-//
-// Created by Damien Ronssin on 18.10.26.
-//
-
 #ifndef RegionRetryPanel_h
 #define RegionRetryPanel_h
 
