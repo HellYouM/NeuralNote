@@ -5,6 +5,7 @@
 #include "TranscriptionManager.h"
 #include "PluginProcessor.h"
 #include "NeuralNoteMainView.h"
+#include "InstrumentInfo.h"
 #include "InstrumentPresetState.h"
 #include "InstrumentSelection.h"
 #include "NNFileUtils.h"
@@ -421,6 +422,19 @@ bool TranscriptionManager::startRegionRetry(const RegionRetry::SourceInterval& i
                                             const std::vector<msl::InstrumentGroup>& inGroups,
                                             std::string* outError)
 {
+    return startRegionRetry(inSelection,
+                            inContextSeconds,
+                            inGroups,
+                            RegionRetry::ReplacementScope {},
+                            outError);
+}
+
+bool TranscriptionManager::startRegionRetry(const RegionRetry::SourceInterval& inSelection,
+                                            double inContextSeconds,
+                                            const std::vector<msl::InstrumentGroup>& inGroups,
+                                            const RegionRetry::ReplacementScope& inScope,
+                                            std::string* outError)
+{
     jassert(MessageManager::getInstance()->isThisTheMessageThread());
 
     if (outError) {
@@ -487,6 +501,33 @@ bool TranscriptionManager::startRegionRetry(const RegionRetry::SourceInterval& i
     std::vector<msl::InstrumentGroup> groups = inGroups;
     std::sort(groups.begin(), groups.end());
     groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
+
+    // The replacement scope is normalized here once: out-of-scope notes stay protected, so an
+    // unknown group would otherwise silently replace nothing.
+    RegionRetry::ReplacementScope scope = inScope;
+
+    if (scope.mode == RegionRetry::ReplacementScope::Mode::SelectedInstruments) {
+        std::string scope_error;
+        std::optional<RegionRetry::ReplacementScope> normalized =
+            RegionRetry::ReplacementScope::selected(scope.groups, &scope_error);
+
+        if (!normalized.has_value()) {
+            return fail(scope_error);
+        }
+
+        scope = *normalized;
+
+        // Without an explicit conditioning list the user conditioned on nothing less than all
+        // instruments by using the retry at all, so a selected subset is fine.
+        if (!groups.empty()) {
+            for (const msl::InstrumentGroup replacement: scope.groups) {
+                if (std::find(groups.begin(), groups.end(), replacement) == groups.end()) {
+                    return fail("The replacement scope must be part of the conditioning groups.");
+                }
+            }
+        }
+    }
+
     const std::string profile_label =
         settings.profileLabel.empty() ? settings.presetId : settings.profileLabel;
     const ModelSize model_size = *mTranscriptionModelSize;
@@ -553,6 +594,7 @@ bool TranscriptionManager::startRegionRetry(const RegionRetry::SourceInterval& i
     if (!mRetryController.start(crop,
                                 settings,
                                 groups,
+                                scope,
                                 profile_label,
                                 mRetryHistory.getRevision(),
                                 source->getSourceGeneration(),
@@ -648,13 +690,15 @@ bool TranscriptionManager::startTimingRefinement(const RegionRetry::SourceInterv
 
     // The baseline in crop-local time, limited to what the analysis buffer actually covers. A note
     // outside the context can be neither eligible nor a same-pitch neighbour of an eligible one, so
-    // dropping it changes nothing and bounds the neighbour scan.
+    // dropping it changes nothing and bounds the neighbour scan. A note crossing the crop origin
+    // keeps its negative local start; areValidCropLocalNoteEvents accepts it as context, and the
+    // composition later restores the accepted note from the unshifted source-time baseline.
     auto baseline_local = std::make_shared<std::vector<NoteEvent>>();
     const std::vector<NoteEvent>& working = mRetryHistory.getWorking();
     baseline_local->reserve(working.size());
 
     for (const NoteEvent& note: working) {
-        if (note.endTime < crop.effectiveContext.start || note.startTime > crop.effectiveContext.end) {
+        if (note.endTime <= crop.effectiveContext.start || note.startTime > crop.effectiveContext.end) {
             continue;
         }
 
@@ -708,7 +752,8 @@ bool TranscriptionManager::startTimingRefinement(const RegionRetry::SourceInterv
                                                                            TRANSCRIPTION_SAMPLE_RATE,
                                                                            local_selection,
                                                                            *baseline_local,
-                                                                           inParameters);
+                                                                           inParameters,
+                                                                           inCrop.originSeconds);
 
             if (inCancel.load()) {
                 return RunStatus::Cancelled;
@@ -742,6 +787,7 @@ bool TranscriptionManager::startTimingRefinement(const RegionRetry::SourceInterv
     if (!mRetryController.start(crop,
                                 settings,
                                 groups,
+                                RegionRetry::ReplacementScope {},
                                 profile_label,
                                 mRetryHistory.getRevision(),
                                 source->getSourceGeneration(),
@@ -929,6 +975,7 @@ bool TranscriptionManager::startDynamics(const RegionRetry::SourceInterval& inSe
     if (!mRetryController.start(crop,
                                 settings,
                                 groups,
+                                RegionRetry::ReplacementScope {},
                                 profile_label,
                                 mRetryHistory.getRevision(),
                                 source->getSourceGeneration(),
@@ -1028,7 +1075,7 @@ bool TranscriptionManager::acceptRegionRetry(bool inConfirmEmptyRemoval, std::st
     }
 
     if (mRetryComposition.requiresEmptyRemovalConfirmation && !inConfirmEmptyRemoval) {
-        return fail("This candidate removes every note in the selection. Confirm the empty result to accept it.");
+        return fail(regionRetryEmptyRemovalMessage(mRetryComposition).toStdString());
     }
 
     _stopRetryPreview(false);
@@ -1048,6 +1095,15 @@ bool TranscriptionManager::acceptRegionRetry(bool inConfirmEmptyRemoval, std::st
 
     for (const msl::InstrumentGroup group: mRetryController.getGroups()) {
         provenance.groups.push_back(static_cast<int>(group));
+    }
+
+    if (mRetryController.getReplacementScope().mode
+        == RegionRetry::ReplacementScope::Mode::SelectedInstruments) {
+        provenance.replacementMode = "selected";
+
+        for (const msl::InstrumentGroup group: mRetryController.getReplacementScope().groups) {
+            provenance.replacementGroups.push_back(static_cast<int>(group));
+        }
     }
 
     provenance.modelSize = modelSizeToString(mRetryModelSize);
@@ -1084,6 +1140,7 @@ bool TranscriptionManager::acceptRegionRetry(bool inConfirmEmptyRemoval, std::st
     provenance.conflictCount = mRetryComposition.boundaryConflicts.size();
     provenance.derivedCount = mRetryComposition.derivedNotes.size();
     provenance.derivedExcludedCount = mRetryComposition.derivedExcludedCount;
+    provenance.ignoredByScopeCount = mRetryComposition.ignoredByScopeNotes.size();
     provenance.acceptedRevision = mRetryHistory.getRevision();
     provenance.acceptedAtUnixMs = static_cast<double>(Time::getCurrentTime().toMilliseconds());
 
@@ -1205,7 +1262,8 @@ void TranscriptionManager::_validateReviewedRetryCandidate()
                                              mRetryController.getCandidateSourceNotes(),
                                              mRetryController.getCrop().selection,
                                              mRetryController.getSettings().range,
-                                             duration);
+                                             duration,
+                                             mRetryController.getReplacementScope());
 
     if (!mRetryComposition.valid) {
         const std::string reason = mRetryComposition.error;

@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -215,6 +216,40 @@ const NoteEvent* findNote(const std::vector<NoteEvent>& inNotes, int inPitch)
     for (const NoteEvent& note: inNotes) {
         if (note.pitch == inPitch) {
             return &note;
+        }
+    }
+
+    return nullptr;
+}
+
+bool sameNoteFields(const std::vector<NoteEvent>& inA, const std::vector<NoteEvent>& inB)
+{
+    if (inA.size() != inB.size()) {
+        return false;
+    }
+
+    for (std::size_t index = 0; index < inA.size(); index++) {
+        if (inA[index].pitch != inB[index].pitch || inA[index].program != inB[index].program
+            || !juce::exactlyEqual(inA[index].startTime, inB[index].startTime)
+            || !juce::exactlyEqual(inA[index].endTime, inB[index].endTime)
+            || !juce::exactlyEqual(inA[index].amplitude, inB[index].amplitude)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+const RegionRetry::ScopeGroupReport* findScopeReport(
+    const std::vector<RegionRetry::ScopeGroupReport>& inReports, std::optional<msl::InstrumentGroup> inGroup)
+{
+    if (!inGroup.has_value()) {
+        return nullptr;
+    }
+
+    for (const RegionRetry::ScopeGroupReport& report: inReports) {
+        if (report.group == *inGroup) {
+            return &report;
         }
     }
 
@@ -517,6 +552,273 @@ void testTimingRefinementCancelAndReject()
     check(!manager->isRegionRetryActive(), "rejecting ends the transaction");
     check(findNote(manager->getNoteEventVector(), 64)->startTime == 1.500,
           "rejecting leaves the accepted notes untouched");
+
+    audio.deleteFile();
+}
+
+/** Regression for the crop-origin failure: a sustained baseline note crossing the crop start keeps
+    a negative crop-local onset, and the refinement must treat it as context and not reject the
+    whole attempt. The audio is constant 0.5 over the crossing note, then silence, then a step at
+    2.450 that the eligible note's late claimed onset (2.500) can move onto. Selection [2.0, 3.0]
+    with 1 s context puts the crop origin at 1.0, so the crossing note [0.900, 2.200] lands at
+    [-0.1, 1.2] in crop-local time. */
+void testTimingRefinementCrossesCropStart()
+{
+    const juce::File audio = writeMonoWav("nn_timing_crop_start.wav", [] {
+        std::vector<float> samples(static_cast<std::size_t>(std::llround(SAMPLE_RATE * AUDIO_SECONDS)), 0.0f);
+        fillConstant(samples, 0.0, 2.2, 0.5f);
+        fillConstant(samples, 2.45, AUDIO_SECONDS, 0.6f);
+        return samples;
+    }());
+
+    NeuralNoteAudioProcessor processor;
+    loadAndPopulateWith(processor, audio, "[[0.900000,2.200000,60,0],[2.500000,2.800000,64,0]]");
+
+    TranscriptionManager* manager = processor.getTranscriptionManager();
+    std::string error;
+
+    const std::vector<NoteEvent> baseline = manager->getNoteEventVector();
+    check(baseline.size() == 2, "the restored transcription has the crossing and eligible notes");
+
+    check(manager->startTimingRefinement({2.0, 3.0}, 1.0, enabledParameters(), &error),
+          "the timing refinement starts with a crossed crop origin: " + error);
+
+    check(waitForReviewing(*manager), "the refinement reaches review with a crossed crop origin: " + error);
+
+    const TimingRefinement::Proposal& proposal = manager->getTimingRefinementProposal();
+    check(proposal.eligibleCount == 1, "only the contained note is eligible");
+    check(proposal.changedCount == 1, "the late onset moved despite the crossing context note");
+    check(proposal.abstainedCount == 0, "nothing abstained");
+    check(proposal.notes.size() == 2, "the crossing context note stays in the proposal");
+    check(proposal.notes[0].startTime < 0.0, "the crossing note keeps its negative local start");
+
+    const RegionRetry::Composition& composition = manager->getRegionRetryComposition();
+    check(composition.valid, "the crossed candidate composes: " + composition.error);
+    check(composition.protectedNotes.size() == 1, "only the crossing note is protected");
+    check(findNote(composition.protectedNotes, 60) != nullptr, "the crossing note is the protected one");
+    check(composition.removedNotes.size() == 1 && composition.insertedNotes.size() == 1,
+          "the contained note is replaced");
+    check(composition.contextOnlyNotes.size() == 1,
+          "the crossed candidate's copy of the crossing note is diagnostic only");
+    check(composition.boundaryConflicts.empty(), "there is no boundary conflict across the origin");
+
+    check(manager->acceptRegionRetry(false, &error), "the candidate is accepted: " + error);
+
+    const std::vector<NoteEvent> accepted = manager->getNoteEventVector();
+    check(accepted.size() == 2, "the accepted transcription still has two notes");
+
+    const NoteEvent* moved = findNote(accepted, 64);
+    check(moved != nullptr && std::abs(moved->startTime - 2.450) < 1.0 / SAMPLE_RATE,
+          "the late onset moved onto the true attack across the origin");
+    check(moved != nullptr && moved->endTime == 2.800, "the moved note keeps its release");
+
+    const NoteEvent* crossing = findNote(accepted, 60);
+    check(crossing != nullptr && crossing->startTime == 0.900 && crossing->endTime == 2.200,
+          "the crossing note keeps its exact original source-time values");
+
+    check(manager->undoRegionRetry(&error), "the accepted refinement offers undo: " + error);
+    const std::vector<NoteEvent> undone = manager->getNoteEventVector();
+    check(findNote(undone, 60)->startTime == 0.900 && findNote(undone, 60)->endTime == 2.200
+              && findNote(undone, 64)->startTime == 2.500,
+          "undo restores the exact baseline");
+
+    audio.deleteFile();
+}
+
+void testTimingRefinementNoteEndsExactlyAtCropStart()
+{
+    const juce::File audio = writeMonoWav(
+        "nn_timing_ends_at_crop_start.wav",
+        makeStepAudio(2.45));
+
+    NeuralNoteAudioProcessor processor;
+    loadAndPopulateWith(
+        processor,
+        audio,
+        "[[0.500000,1.000000,60,0],[2.500000,2.800000,64,0]]");
+
+    TranscriptionManager* manager = processor.getTranscriptionManager();
+    const std::vector<NoteEvent> baseline = manager->getNoteEventVector();
+    check(baseline.size() == 2, "the baseline contains both notes");
+
+    std::string error;
+
+    // Selection [2,3] with 1 s context gives a crop origin of 1.
+    // The earlier note ends exactly there and must stay outside analysis.
+    const bool started = manager->startTimingRefinement(
+        {2.0, 3.0}, 1.0, enabledParameters(), &error);
+    check(started, "timing refinement starts: " + error);
+
+    const bool reviewing = started && waitForReviewing(*manager);
+    check(reviewing,
+          "timing reaches review when a note ends at the crop origin: "
+              + manager->getRegionRetryController().getError());
+
+    if (!reviewing) {
+        audio.deleteFile();
+        return;
+    }
+
+    const TimingRefinement::Proposal& proposal =
+        manager->getTimingRefinementProposal();
+
+    check(proposal.notes.size() == 1,
+          "the note ending at the crop origin is excluded from analysis");
+    check(proposal.eligibleCount == 1 && proposal.changedCount == 1,
+          "only the eligible late onset is corrected");
+
+    const bool accepted = manager->acceptRegionRetry(false, &error);
+    check(accepted, "the timing candidate is accepted: " + error);
+
+    if (!accepted) {
+        audio.deleteFile();
+        return;
+    }
+
+    const std::vector<NoteEvent> result = manager->getNoteEventVector();
+    check(result.size() == baseline.size(), "accept preserves note count");
+
+    const NoteEvent* earlier = findNote(result, 60);
+    check(earlier != nullptr
+              && earlier->startTime == 0.500
+              && earlier->endTime == 1.000,
+          "the earlier note retains its exact source-time boundaries");
+
+    const NoteEvent* moved = findNote(result, 64);
+    check(moved != nullptr
+              && std::abs(moved->startTime - 2.450) < 1.0 / SAMPLE_RATE
+              && moved->endTime == 2.800,
+          "the eligible onset moves to the attack without changing release");
+
+    check(manager->undoRegionRetry(&error),
+          "the accepted correction can be undone: " + error);
+
+    const std::vector<NoteEvent> undone = manager->getNoteEventVector();
+    check(undone.size() == baseline.size(), "undo restores note count");
+
+    for (std::size_t i = 0; i < std::min(undone.size(), baseline.size()); ++i) {
+        const NoteEvent& actual = undone[i];
+        const NoteEvent& expected = baseline[i];
+        check(actual.startTime == expected.startTime
+                  && actual.endTime == expected.endTime
+                  && actual.pitch == expected.pitch
+                  && actual.program == expected.program
+                  && actual.amplitude == expected.amplitude,
+              "undo restores every original note field exactly");
+    }
+
+    audio.deleteFile();
+}
+
+void testScopedRegionRetryTransaction()
+{
+    const juce::File audio = writeMonoWav("nn_scoped_retry_transaction.wav", makeStepAudio(0.5));
+
+    NeuralNoteAudioProcessor processor;
+    loadAndPopulateWith(processor,
+                        audio,
+                        "[[0.600000,0.900000,60,0],[0.900000,1.200000,40,33],"
+                        "[1.500000,1.700000,38,128],[0.100000,0.300000,62,0]]");
+
+    TranscriptionManager* manager = processor.getTranscriptionManager();
+    auto* source = processor.getSourceAudioManager();
+    std::string error;
+
+    const std::vector<NoteEvent> baseline = manager->getNoteEventVector();
+    check(baseline.size() == 4, "the scoped baseline has four notes");
+    check(!manager->canUndoRegionRetry(), "the scoped baseline has no undo level");
+
+    const auto scope = RegionRetry::ReplacementScope::selected(
+        {msl::InstrumentGroup::AcousticPiano, msl::InstrumentGroup::ElectricBass});
+    check(scope.has_value(), "the scoped retry has a valid replacement subset");
+
+    const RegionRetry::CropPlan crop =
+        RegionRetry::planCrop({0.5, 2.0},
+                              RegionRetry::DEFAULT_CONTEXT_SECONDS,
+                              TRANSCRIPTION_SAMPLE_RATE,
+                              source->getNumSamplesDownAcquired());
+    check(crop.valid, "the scoped retry crop is valid: " + crop.error);
+
+    RegionRetryController& controller = manager->getRegionRetryController();
+    controller.setRunner(
+        [](const RegionRetry::CropPlan&,
+           const InstrumentPresetSettings::Settings&,
+           const std::vector<msl::InstrumentGroup>&,
+           const std::atomic<bool>&,
+           std::vector<NoteEvent>& outNotes,
+           std::string&) {
+            // Crop-local candidate: the bass keeps its replacement, the piano receives no note.
+            outNotes = {makeNote(0.9, 1.2, 40, BASS)};
+            return RegionRetryController::RunStatus::Succeeded;
+        });
+
+    check(controller.start(crop,
+                           {},
+                           {msl::InstrumentGroup::AcousticPiano, msl::InstrumentGroup::ElectricBass},
+                           *scope,
+                           "",
+                           0,
+                           source->getSourceGeneration(),
+                           &error),
+          "the scoped retry starts through the injected runner: " + error);
+
+    const bool reviewing = waitForReviewing(*manager);
+    check(reviewing, "the scoped candidate reaches review");
+
+    if (!reviewing) {
+        audio.deleteFile();
+        return;
+    }
+
+    const RegionRetry::Composition& composition = manager->getRegionRetryComposition();
+    check(composition.valid, "the scoped candidate composes: " + composition.error);
+    check(composition.requiresEmptyRemovalConfirmation,
+          "the scoped candidate asks for the per-group empty-removal confirmation");
+    check(composition.removedNotes.size() == 2 && composition.insertedNotes.size() == 1,
+          "the composition removes piano and bass and inserts the bass replacement");
+
+    const auto* piano_report = findScopeReport(composition.scopeGroupReports,
+                                               msl::instrumentGroupFor(PIANO));
+    const auto* bass_report = findScopeReport(composition.scopeGroupReports,
+                                              msl::instrumentGroupFor(BASS));
+    check(piano_report != nullptr && piano_report->wouldEmpty,
+          "the piano report asks for the confirmation");
+    check(bass_report != nullptr && !bass_report->wouldEmpty,
+          "the repopulated bass does not ask for the confirmation");
+
+    check(!manager->acceptRegionRetry(false, &error),
+          "unconfirmed acceptance is refused for the emptied piano");
+    check(error.find("Piano") != std::string::npos,
+          "the refusal names the emptied piano");
+    check(error.find("Bass") == std::string::npos,
+          "the refusal does not name the retained bass");
+    check(error.find("every note in the selection") == std::string::npos,
+          "the scoped refusal does not claim the whole selection is empty");
+    check(sameNoteFields(manager->getNoteEventVector(), baseline),
+          "the unconfirmed refusal leaves the accepted notes unchanged");
+
+    check(manager->acceptRegionRetry(true, &error),
+          "the confirmed scoped acceptance succeeds: " + error);
+
+    const std::vector<NoteEvent> accepted = manager->getNoteEventVector();
+    check(accepted.size() == 3, "the accepted scoped result keeps the protected material");
+    check(findNote(accepted, 60) == nullptr, "the emptied piano is gone");
+    check(findNote(accepted, 40) != nullptr && findNote(accepted, 40)->program == BASS,
+          "the bass keeps its replacement");
+    check(findNote(accepted, 38) != nullptr
+              && findNote(accepted, 38)->startTime == 1.500
+              && findNote(accepted, 38)->endTime == 1.700
+              && findNote(accepted, 38)->program == DRUMS,
+          "the out-of-scope drums stay byte-identical");
+    check(findNote(accepted, 62) != nullptr
+              && findNote(accepted, 62)->startTime == 0.100
+              && findNote(accepted, 62)->endTime == 0.300,
+          "the note before the selection stays byte-identical");
+
+    check(manager->undoRegionRetry(&error),
+          "the accepted scoped retry can be undone: " + error);
+    check(sameNoteFields(manager->getNoteEventVector(), baseline),
+          "undo restores every baseline note field exactly");
 
     audio.deleteFile();
 }
@@ -1617,6 +1919,9 @@ int main(int, char**)
     testTimingRefinementRejectsInvalidRequests();
     testTimingRefinementTransaction();
     testTimingRefinementCancelAndReject();
+    testTimingRefinementCrossesCropStart();
+    testTimingRefinementNoteEndsExactlyAtCropStart();
+    testScopedRegionRetryTransaction();
     testDynamicsRejectsInvalidRequests();
     testDynamicsTransaction();
     testDynamicsCancelAndReject();

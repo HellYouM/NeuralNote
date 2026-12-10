@@ -1,5 +1,8 @@
 #include "RegionRetryPanel.h"
 
+#include <algorithm>
+
+#include "InstrumentInfo.h"
 #include "InstrumentPresetState.h"
 #include "InstrumentSelection.h"
 #include "NNFileUtils.h"
@@ -11,10 +14,13 @@
 
 namespace
 {
-constexpr int PANEL_HEIGHT = 66;
 constexpr int EDGE = 10;
 constexpr int FIELD_WIDTH = 72;
 constexpr int ROW_HEIGHT = 22;
+constexpr int VERTICAL_PADDING = 8;
+constexpr int ROW_GAP = 4;
+constexpr int STATUS_HEIGHT = 18;
+constexpr int PANEL_HEIGHT = 2 * VERTICAL_PADDING + 3 * ROW_HEIGHT + 2 * ROW_GAP + STATUS_HEIGHT;
 
 void styleField(juce::TextEditor& ioField)
 {
@@ -63,6 +69,7 @@ RegionRetryPanel::RegionRetryPanel(NeuralNoteAudioProcessor& inProcessor)
     , mStartLabel("start", "Start")
     , mEndLabel("end", "End")
     , mGroupsButton("groups")
+    , mReplaceButton("replace")
     , mTimingButton("timing")
     , mDynamicsButton("dynamics")
     , mDisplacementButton("displacement")
@@ -105,6 +112,7 @@ RegionRetryPanel::RegionRetryPanel(NeuralNoteAudioProcessor& inProcessor)
 
     const ButtonSetup setups[] = {
         {&mGroupsButton, "All instruments", false},
+        {&mReplaceButton, "All notes", false},
         {&mTimingButton, "Timing", false},
         {&mDynamicsButton, "Dynamics", false},
         {&mDisplacementButton, "\u00b1100 ms", false},
@@ -138,6 +146,8 @@ RegionRetryPanel::RegionRetryPanel(NeuralNoteAudioProcessor& inProcessor)
     mCandidateButton.setColour(NnFlatButton::backgroundOnColourId, nn::colours::accentFillToggle());
 
     mGroupsButton.setTooltip("Instruments this retry conditions on. Does not change the full-song selection.");
+    mReplaceButton.setTooltip(
+        "Notes to replace when this retry finishes: by default everything in the passage, or only the chosen instruments, with the others protected.");
     mTimingButton.setTooltip("Refine the onset timing of the selected passage instead of retrying the model.");
     mDynamicsButton.setTooltip("Estimate velocities for the selected passage from the audio instead of retrying the model.");
     mDisplacementButton.setTooltip("How far a note's onset may be moved. Bounded and never persisted.");
@@ -153,6 +163,7 @@ RegionRetryPanel::RegionRetryPanel(NeuralNoteAudioProcessor& inProcessor)
     mUndoButton.setTooltip("Restore the notes the last accepted retry replaced.");
 
     mGroupsButton.onClick = [this] { _showGroupsMenu(); };
+    mReplaceButton.onClick = [this] { _showReplaceMenu(); };
     mTimingButton.onClick = [this] {
         mTimingMode = mTimingButton.getToggleState();
 
@@ -265,7 +276,11 @@ void RegionRetryPanel::_initialiseGroups()
 {
     mGroups = InstrumentSelection::get(mProcessor.getValueTree());
     mGroupsInitialised = true;
+    // The replacement scope must stay a subset of the conditioning groups (or be empty for
+    // all notes); a fresh full-song selection invalidates any previously chosen subset.
+    mReplacementGroups.clear();
     mGroupsButton.setLabel(_groupsLabel(), nn::fonts::buttonLabel());
+    mReplaceButton.setLabel(_replaceLabel(), nn::fonts::buttonLabel());
 }
 
 void RegionRetryPanel::_refreshFromManager()
@@ -284,6 +299,8 @@ void RegionRetryPanel::_refreshFromManager()
     mStartField.setEnabled(fields_live);
     mEndField.setEnabled(fields_live);
     mGroupsButton.setEnabled(fields_live && !mTimingMode && !mDynamicsMode);
+    mReplaceButton.setEnabled(fields_live && !mTimingMode && !mDynamicsMode);
+    mReplaceButton.setLabel(_replaceLabel(), nn::fonts::buttonLabel());
     mTimingButton.setEnabled(fields_live);
     mTimingButton.setToggleState(mTimingMode, juce::dontSendNotification);
     mDynamicsButton.setEnabled(fields_live);
@@ -350,7 +367,7 @@ void RegionRetryPanel::_refreshFromManager()
             }
 
             if (mAwaitingEmptyConfirmation) {
-                mStatusText = "The candidate removes every note. Accept again to confirm.";
+                mStatusText = regionRetryEmptyRemovalMessage(composition);
             }
         }
     } else if (state == RegionRetryController::State::Idle) {
@@ -451,8 +468,24 @@ void RegionRetryPanel::_start()
         if (!manager->startDynamics(mSelection, settings, &error)) {
             mErrorText = juce::String(error);
         }
-    } else if (!manager->startRegionRetry(mSelection, RegionRetry::DEFAULT_CONTEXT_SECONDS, mGroups, &error)) {
-        mErrorText = juce::String(error);
+    } else {
+        RegionRetry::ReplacementScope scope;
+
+        if (!mReplacementGroups.empty()) {
+            auto selected = RegionRetry::ReplacementScope::selected(mReplacementGroups, &error);
+
+            if (!selected) {
+                mErrorText = juce::String(error);
+                _refreshFromManager();
+                return;
+            }
+
+            scope = *selected;
+        }
+
+        if (!manager->startRegionRetry(mSelection, RegionRetry::DEFAULT_CONTEXT_SECONDS, mGroups, scope, &error)) {
+            mErrorText = juce::String(error);
+        }
     }
 
     _refreshFromManager();
@@ -471,9 +504,9 @@ void RegionRetryPanel::_accept()
     const bool confirmed = mAwaitingEmptyConfirmation;
 
     if (!mProcessor.getTranscriptionManager()->acceptRegionRetry(confirmed, &error)) {
-        if (!confirmed && juce::String(error).containsIgnoreCase("confirm")) {
+        if (!confirmed
+            && mProcessor.getTranscriptionManager()->getRegionRetryComposition().requiresEmptyRemovalConfirmation) {
             mAwaitingEmptyConfirmation = true;
-            mStatusText = "The candidate removes every note. Accept again to confirm.";
         } else {
             mErrorText = juce::String(error);
         }
@@ -604,6 +637,44 @@ void RegionRetryPanel::_showMaxVelocityMenu()
     });
 }
 
+void RegionRetryPanel::_showReplaceMenu()
+{
+    // Only conditioning instruments can be replaced; others are always protected by the scope.
+    juce::PopupMenu menu;
+    menu.addItem(1, "All notes", true, mReplacementGroups.empty());
+
+    int index = 2;
+
+    for (const auto group: mGroups) {
+        const bool is_current = std::find(mReplacementGroups.begin(), mReplacementGroups.end(), group)
+            != mReplacementGroups.end();
+        menu.addItem(index,
+                     instrumentDisplayForGroup(group).name,
+                     true,
+                     is_current);
+        index++;
+    }
+
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&mReplaceButton),
+                       [this, base = index](int inResult) {
+        if (inResult <= 0 || inResult >= base) {
+            return;
+        }
+
+        if (inResult == 1) {
+            mReplacementGroups.clear();
+        } else {
+            // Toggle the chosen conditioning group in or out of the replacement subset. The helper
+            // refuses to remove the final group, so this menu cannot widen the scope to all notes.
+            const auto group = mGroups[static_cast<size_t>(inResult - 2)];
+            RegionRetry::toggleReplacementGroup(mReplacementGroups, group);
+        }
+
+        mReplaceButton.setLabel(_replaceLabel(), nn::fonts::buttonLabel());
+        _refreshFromManager();
+    });
+}
+
 void RegionRetryPanel::_showGroupsMenu()
 {
     const auto profiles = InstrumentPresetState::availableProfiles(NNFileUtils::getInstrumentProfilesFile());
@@ -636,7 +707,22 @@ void RegionRetryPanel::_showGroupsMenu()
             mGroups = profiles.profiles[index].groups;
         }
 
+        // A conditioning change can invalidate a replacement subset, but it must never widen it to
+        // all notes. Keep the groups still offered, or fall back to the new conditioning set.
+        if (!mGroups.empty() && !mReplacementGroups.empty()) {
+            std::vector<msl::InstrumentGroup> retained;
+
+            for (const msl::InstrumentGroup group: mReplacementGroups) {
+                if (std::find(mGroups.begin(), mGroups.end(), group) != mGroups.end()) {
+                    retained.push_back(group);
+                }
+            }
+
+            mReplacementGroups = retained.empty() ? mGroups : retained;
+        }
+
         mGroupsButton.setLabel(_groupsLabel(), nn::fonts::buttonLabel());
+        mReplaceButton.setLabel(_replaceLabel(), nn::fonts::buttonLabel());
         _refreshFromManager();
     });
 }
@@ -656,6 +742,19 @@ juce::String RegionRetryPanel::_groupsLabel() const
     }
 
     return juce::String(static_cast<int>(mGroups.size())) + " instruments";
+}
+
+juce::String RegionRetryPanel::_replaceLabel() const
+{
+    if (mReplacementGroups.empty()) {
+        return "All notes";
+    }
+
+    if (mReplacementGroups.size() == 1) {
+        return instrumentDisplayForGroup(mReplacementGroups.front()).name;
+    }
+
+    return juce::String(static_cast<int>(mReplacementGroups.size())) + " instruments";
 }
 
 juce::String RegionRetryPanel::_displacementLabel() const
@@ -693,15 +792,15 @@ void RegionRetryPanel::paint(juce::Graphics& g)
     g.setFont(nn::fonts::meta());
     g.setColour(mErrorText.isNotEmpty() ? nn::colours::warn : nn::colours::textFainter);
     g.drawText(mErrorText.isNotEmpty() ? mErrorText : mStatusText,
-               juce::Rectangle<int>(EDGE, 40, getWidth() - 2 * EDGE, 18),
+               getLocalBounds().reduced(EDGE, VERTICAL_PADDING).removeFromBottom(STATUS_HEIGHT),
                juce::Justification::centredLeft,
                true);
 }
 
 void RegionRetryPanel::resized()
 {
-    auto bounds = getLocalBounds().reduced(EDGE, 8);
-    bounds.removeFromBottom(18);
+    auto bounds = getLocalBounds().reduced(EDGE, VERTICAL_PADDING);
+    bounds.removeFromBottom(STATUS_HEIGHT);
 
     auto first = bounds.removeFromTop(ROW_HEIGHT);
     mStartLabel.setBounds(first.removeFromLeft(36));
@@ -724,7 +823,7 @@ void RegionRetryPanel::resized()
     first.removeFromLeft(6);
     mGroupsButton.setBounds(first);
 
-    bounds.removeFromTop(4);
+    bounds.removeFromTop(ROW_GAP);
 
     auto second = bounds.removeFromTop(ROW_HEIGHT);
     mCurrentButton.setBounds(second.removeFromLeft(80));
@@ -742,6 +841,11 @@ void RegionRetryPanel::resized()
     mMinVelocityButton.setBounds(second.removeFromLeft(74));
     second.removeFromLeft(4);
     mMaxVelocityButton.setBounds(second.removeFromLeft(74));
+
+    bounds.removeFromTop(ROW_GAP);
+
+    auto third = bounds.removeFromTop(ROW_HEIGHT);
+    mReplaceButton.setBounds(third.removeFromLeft(120));
 }
 
 void RegionRetryPanel::timerCallback()

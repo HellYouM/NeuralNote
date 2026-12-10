@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -149,6 +150,44 @@ InstrumentDisplay instrumentDisplayForGroup(msl::InstrumentGroup inGroup)
 
     return display != nullptr ? InstrumentDisplay {display->name, display->abbreviation}
                               : InstrumentDisplay {juce::String(std::string(msl::instrumentName(inGroup))), "???"};
+}
+
+juce::String regionRetryEmptyRemovalMessage(const RegionRetry::Composition& inComposition)
+{
+    if (!inComposition.requiresEmptyRemovalConfirmation) {
+        return {};
+    }
+
+    if (inComposition.scope.mode == RegionRetry::ReplacementScope::Mode::AllInstruments) {
+        return "This candidate removes every note in the selection. Confirm the empty result to accept it.";
+    }
+
+    std::vector<juce::String> empty_groups;
+
+    for (const RegionRetry::ScopeGroupReport& report: inComposition.scopeGroupReports) {
+        if (report.wouldEmpty) {
+            empty_groups.push_back(instrumentDisplayForGroup(report.group).name);
+        }
+    }
+
+    jassert(!empty_groups.empty());
+
+    if (empty_groups.empty()) {
+        return "This candidate removes every note from the selected instruments. Confirm the empty result to accept it.";
+    }
+
+    juce::String names;
+
+    for (std::size_t index = 0; index < empty_groups.size(); index++) {
+        if (index > 0) {
+            names += index + 1 == empty_groups.size() ? " and " : ", ";
+        }
+
+        names += empty_groups[index];
+    }
+
+    return "This candidate removes all notes for " + names
+        + " in the selection. Confirm the empty result to accept it.";
 }
 
 juce::Colour instrumentColourFor(int inProgram)

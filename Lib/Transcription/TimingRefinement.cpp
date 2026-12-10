@@ -137,7 +137,8 @@ TimingRefinement::Proposal TimingRefinement::refine(const float* inSamples,
                                                     double inSampleRate,
                                                     const RegionRetry::SourceInterval& inSelection,
                                                     const std::vector<NoteEvent>& inBaselineNotes,
-                                                    const Parameters& inParameters)
+                                                    const Parameters& inParameters,
+                                                    double inOriginSeconds)
 {
     Proposal proposal;
     proposal.parameters = inParameters;
@@ -158,7 +159,7 @@ TimingRefinement::Proposal TimingRefinement::refine(const float* inSamples,
 
     std::string notes_error;
 
-    if (!RegionRetry::areValidNoteEvents(inBaselineNotes, &notes_error)) {
+    if (!RegionRetry::areValidCropLocalNoteEvents(inBaselineNotes, inOriginSeconds, &notes_error)) {
         proposal.error = notes_error.empty() ? "The baseline notes are not valid." : notes_error;
         return proposal;
     }

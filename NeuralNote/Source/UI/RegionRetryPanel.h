@@ -68,6 +68,8 @@ private:
 
     void _showGroupsMenu();
 
+    void _showReplaceMenu();
+
     void _showDisplacementMenu();
 
     void _showStrengthMenu();
@@ -77,6 +79,8 @@ private:
     void _showMaxVelocityMenu();
 
     juce::String _groupsLabel() const;
+
+    juce::String _replaceLabel() const;
 
     juce::String _displacementLabel() const;
 
@@ -96,6 +100,7 @@ private:
     juce::TextEditor mEndField;
 
     NnFlatButton mGroupsButton;
+    NnFlatButton mReplaceButton;
     NnFlatButton mTimingButton;
     NnFlatButton mDynamicsButton;
     NnFlatButton mDisplacementButton;
@@ -116,6 +121,11 @@ private:
     RegionRetry::SourceInterval mSelection;
     std::vector<msl::InstrumentGroup> mGroups;
     bool mGroupsInitialised = false;
+
+    // What the next retry replaces. Empty means every note in the passage (the historic behavior);
+    // a non-empty list replaces only these conditioning groups and protects the rest. Only the
+    // explicit All notes menu item clears it; toggling off the final group keeps that group.
+    std::vector<msl::InstrumentGroup> mReplacementGroups;
     bool mSyncingSelection = false;
     bool mAwaitingEmptyConfirmation = false;
 

@@ -9,6 +9,8 @@
 
 #include "muscriptor/note.hpp"
 
+#include "RegionRetry.h"
+
 /**
  * How an instrument is named in the UI.
  *
@@ -30,6 +32,15 @@ InstrumentDisplay instrumentDisplayFor(int inProgram);
 
 /** The same by group, for the instrument picker, which offers groups rather than programs. */
 InstrumentDisplay instrumentDisplayForGroup(msl::InstrumentGroup inGroup);
+
+/**
+ * The second-step confirmation text for a retry that would empty material, shared by the manager's
+ * refusal and the review panel so the two cannot describe the transaction differently.
+ *
+ * A scoped retry names only the selected groups that `wouldEmpty`; a whole-selection retry keeps
+ * the historic warning. Empty when the composition needs no confirmation.
+ */
+juce::String regionRetryEmptyRemovalMessage(const RegionRetry::Composition& inComposition);
 
 /**
  * The instrument's colour, fixed per instrument rather than per position in the sidebar, so it

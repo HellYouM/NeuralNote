@@ -80,11 +80,13 @@ public:
 
     /**
      * Queues the job. Fails when a worker is still active (including a cancelled one that has not
-     * settled yet), when a candidate is waiting for review, or when the crop is invalid.
+     * settled yet), when a candidate is waiting for review, or when the crop is invalid. The
+     * replacement scope is snapshotted with the groups: the reviewed composition applies it.
      */
     bool start(const RegionRetry::CropPlan& inCrop,
                InstrumentPresetSettings::Settings inSettings,
                std::vector<msl::InstrumentGroup> inGroups,
+               RegionRetry::ReplacementScope inScope,
                std::string inProfileLabel,
                std::uint64_t inAcceptedRevision,
                std::uint64_t inSourceGeneration,
@@ -121,6 +123,7 @@ public:
     const RegionRetry::CropPlan& getCrop() const { return mCrop; }
     const InstrumentPresetSettings::Settings& getSettings() const { return mSettings; }
     const std::vector<msl::InstrumentGroup>& getGroups() const { return mGroups; }
+    const RegionRetry::ReplacementScope& getReplacementScope() const { return mReplacementScope; }
     const std::string& getProfileLabel() const { return mProfileLabel; }
     std::uint64_t getAcceptedRevision() const { return mAcceptedRevision; }
     std::uint64_t getSourceGeneration() const { return mSourceGeneration; }
@@ -152,6 +155,7 @@ private:
     RegionRetry::CropPlan mCrop;
     InstrumentPresetSettings::Settings mSettings;
     std::vector<msl::InstrumentGroup> mGroups;
+    RegionRetry::ReplacementScope mReplacementScope;
     std::string mProfileLabel;
     std::uint64_t mAcceptedRevision = 0;
     std::uint64_t mSourceGeneration = 0;

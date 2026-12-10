@@ -120,6 +120,18 @@ public:
                           std::string* outError = nullptr);
 
     /**
+     * As the above, with an explicit replacement scope. In SelectedInstruments mode only notes of
+     * the scope's named groups are replaced and everything else in the passage stays protected; in
+     * AllInstruments mode the candidate replaces the passage as in every earlier phase. A selected
+     * scope must be part of the conditioning groups whenever explicit conditioning is given.
+     */
+    bool startRegionRetry(const RegionRetry::SourceInterval& inSelection,
+                          double inContextSeconds,
+                          const std::vector<msl::InstrumentGroup>& inGroups,
+                          const RegionRetry::ReplacementScope& inScope,
+                          std::string* outError = nullptr);
+
+    /**
      * Refine the onset timing of the accepted notes in one selected passage, without inference.
      *
      * Same transaction as a retry: the audio crop is copied, the refinement runs on a worker, the

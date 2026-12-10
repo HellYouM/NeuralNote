@@ -46,6 +46,12 @@ struct Provenance {
     double minConfidence = 0.0;
     std::size_t timingChangedCount = 0;
 
+    // What the accepted result was allowed to replace. "all" is what every session before the
+    // replacement scope existed did; "selected" names the groups in replacementGroups below.
+    std::string replacementMode = "all";
+    std::vector<int> replacementGroups; // msl::InstrumentGroup values when replacementMode="selected"
+    std::size_t ignoredByScopeCount = 0;
+
     // How much of the selected velocity estimate was blended in, and the bounds it mapped onto.
     int estimatorVersion = 0;
     double strength = 0.0;

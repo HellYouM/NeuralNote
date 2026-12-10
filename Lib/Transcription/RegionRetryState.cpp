@@ -130,6 +130,16 @@ std::string RegionRetryState::Provenance::serialize() const
     object->setProperty("sourceName", juce::String(sourceName));
     object->setProperty("codeVersion", juce::String(codeVersion));
     object->setProperty("operation", juce::String(operation));
+    object->setProperty("replacementMode", juce::String(replacementMode));
+
+    juce::Array<juce::var> replacementGroupArray;
+
+    for (const int group: replacementGroups) {
+        replacementGroupArray.add(group);
+    }
+
+    object->setProperty("replacementGroups", replacementGroupArray);
+    object->setProperty("ignoredByScopeCount", static_cast<juce::int64>(ignoredByScopeCount));
     object->setProperty("algorithmVersion", algorithmVersion);
     object->setProperty("maxDisplacementSeconds", maxDisplacementSeconds);
     object->setProperty("minConfidence", minConfidence);
@@ -237,6 +247,23 @@ std::optional<RegionRetryState::Provenance> RegionRetryState::Provenance::parse(
     // the retry provenance readable instead of rejecting the whole record.
     provenance.operation =
         parsed.getProperty("operation", juce::String("model-retry")).toString().toStdString();
+
+    // Fields a replacement-scope-aware session added. Old sessions always replaced everything.
+    provenance.replacementMode =
+        parsed.getProperty("replacementMode", juce::String("all")).toString().toStdString();
+
+    const juce::var replacement_groups = parsed.getProperty("replacementGroups", {});
+
+    if (replacement_groups.isArray()) {
+        for (const juce::var& group: *replacement_groups.getArray()) {
+            if (!group.isInt()) {
+                return std::nullopt;
+            }
+            provenance.replacementGroups.push_back(static_cast<int>(group));
+        }
+    }
+
+    readOptionalSize(parsed, "ignoredByScopeCount", provenance.ignoredByScopeCount);
 
     const juce::var algorithm_version = parsed.getProperty("algorithmVersion", {});
 

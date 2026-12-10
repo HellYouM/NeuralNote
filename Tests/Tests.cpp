@@ -18,6 +18,7 @@
 #include "BatchOutputs.h"
 #include "BatchQueueStore.h"
 #include "DynamicsEstimator.h"
+#include "InstrumentInfo.h"
 #include "InstrumentPreset.h"
 #include "InstrumentPresetSettings.h"
 #include "InstrumentPresetState.h"
@@ -2677,6 +2678,315 @@ void testRetryCompositionAppliesTheRangeAndKeepsDrums()
           "the inserted drum keeps its drum program and is never range-filtered");
 }
 
+const RegionRetry::ScopeGroupReport* findScopeReport(
+    const std::vector<RegionRetry::ScopeGroupReport>& inReports, const std::optional<msl::InstrumentGroup> inGroup)
+{
+    if (!inGroup.has_value()) {
+        return nullptr;
+    }
+
+    for (const RegionRetry::ScopeGroupReport& report: inReports) {
+        if (report.group == *inGroup) {
+            return &report;
+        }
+    }
+
+    return nullptr;
+}
+
+void testReplacementScopeValidatesItsGroups()
+{
+    std::string error;
+    check(!RegionRetry::ReplacementScope::selected({}, &error).has_value() && !error.empty(),
+          "an empty replacement scope is refused");
+
+    check(!RegionRetry::ReplacementScope::selected(
+              {msl::instrumentGroupFor(PIANO).value(), static_cast<msl::InstrumentGroup>(999)}, &error)
+              .has_value()
+              && error.find("unknown") != std::string::npos,
+          "an unknown replacement group is refused");
+
+    auto deduped = RegionRetry::ReplacementScope::selected(
+        {msl::instrumentGroupFor(PIANO).value(), msl::instrumentGroupFor(PIANO).value()});
+    check(deduped.has_value() && deduped->mode == RegionRetry::ReplacementScope::Mode::SelectedInstruments
+              && deduped->groups.size() == 1,
+          "a repeated group is deduplicated");
+
+    const RegionRetry::ReplacementScope all;
+    check(all.mode == RegionRetry::ReplacementScope::Mode::AllInstruments
+              && all.containsProgram(PIANO) && all.containsProgram(BASS) && all.containsProgram(DRUMS),
+          "the default scope contains every program");
+
+    auto piano_scope = RegionRetry::ReplacementScope::selected({msl::instrumentGroupFor(PIANO).value()});
+    check(piano_scope.has_value()
+              && piano_scope->containsProgram(PIANO)
+              && !piano_scope->containsProgram(BASS)
+              && !piano_scope->containsProgram(DRUMS),
+          "a selected scope contains only its own groups");
+
+    check(!msl::instrumentGroupFor(1).has_value(), "the fixture relies on program 1 having no named group");
+    check(!piano_scope->containsProgram(1), "a program without a named group is out of scope");
+}
+
+void testReplacementGroupToggleKeepsAtLeastOne()
+{
+    std::vector<msl::InstrumentGroup> groups;
+
+    check(RegionRetry::toggleReplacementGroup(groups, msl::InstrumentGroup::AcousticPiano),
+          "adding a group to the empty All notes selection changes it");
+    check(groups.size() == 1 && groups[0] == msl::InstrumentGroup::AcousticPiano,
+          "the first selected group becomes the replacement subset");
+
+    const auto first_scope = RegionRetry::ReplacementScope::selected(groups);
+    check(first_scope.has_value()
+              && first_scope->mode == RegionRetry::ReplacementScope::Mode::SelectedInstruments,
+          "selecting from All notes creates a selected-group scope");
+
+    check(RegionRetry::toggleReplacementGroup(groups, msl::InstrumentGroup::ElectricBass),
+          "a second group can be added");
+    check(groups.size() == 2 && groups[0] == msl::InstrumentGroup::AcousticPiano
+              && groups[1] == msl::InstrumentGroup::ElectricBass,
+          "the replacement subset stays sorted");
+
+    check(RegionRetry::toggleReplacementGroup(groups, msl::InstrumentGroup::AcousticPiano),
+          "a non-final group can be removed");
+    check(groups.size() == 1 && groups[0] == msl::InstrumentGroup::ElectricBass,
+          "the remaining group is preserved");
+
+    check(!RegionRetry::toggleReplacementGroup(groups, msl::InstrumentGroup::ElectricBass),
+          "removing the final group is refused");
+    check(groups.size() == 1 && groups[0] == msl::InstrumentGroup::ElectricBass,
+          "the final group is left selected instead of widening to All notes");
+}
+
+void testFinalToggleAttemptDoesNotBroadenComposition()
+{
+    const RegionRetry::SourceInterval selection {10.0, 15.0};
+    constexpr double duration = 30.0;
+
+    const std::vector<NoteEvent> baseline = {
+        makeNote(10.5, 11.0, 60, PIANO),
+        makeNote(11.0, 12.0, 55, BASS),
+        makeNote(12.0, 13.0, 36, DRUMS),
+    };
+
+    std::vector<msl::InstrumentGroup> groups;
+    check(RegionRetry::toggleReplacementGroup(groups, msl::InstrumentGroup::AcousticPiano),
+          "the piano is selected for replacement");
+    check(!RegionRetry::toggleReplacementGroup(groups, msl::InstrumentGroup::AcousticPiano),
+          "the final-group toggle is refused");
+
+    const auto scope = RegionRetry::ReplacementScope::selected(groups);
+    check(scope.has_value(), "the retained group still forms a scoped replacement");
+
+    const RegionRetry::Composition composition =
+        RegionRetry::compose(baseline, {}, selection, {}, duration, *scope);
+
+    check(composition.valid, "the scoped empty candidate is valid: " + composition.error);
+    check(composition.scope.mode == RegionRetry::ReplacementScope::Mode::SelectedInstruments,
+          "the refused toggle never becomes an all-instrument replacement");
+    check(composition.removedNotes.size() == 1 && composition.removedNotes[0].program == PIANO,
+          "only the retained piano is replaced");
+    check(!composition.protectedNotes.empty()
+              && std::any_of(composition.protectedNotes.begin(), composition.protectedNotes.end(),
+                             [](const NoteEvent& note) { return note.program == BASS; })
+              && std::any_of(composition.protectedNotes.begin(), composition.protectedNotes.end(),
+                             [](const NoteEvent& note) { return note.program == DRUMS; }),
+          "the out-of-scope bass and drums stay protected");
+
+    const auto* piano_report =
+        findScopeReport(composition.scopeGroupReports, msl::instrumentGroupFor(PIANO));
+    check(piano_report != nullptr && piano_report->wouldEmpty,
+          "the retained piano is the only emptied selected group");
+}
+
+void testEmptyRemovalMessageNamesOnlyEmptiedGroups()
+{
+    const RegionRetry::SourceInterval selection {10.0, 15.0};
+    constexpr double duration = 30.0;
+
+    auto piano_bass_scope = RegionRetry::ReplacementScope::selected(
+        {msl::instrumentGroupFor(PIANO).value(), msl::instrumentGroupFor(BASS).value()});
+    check(piano_bass_scope.has_value(), "the two-group message scope is valid");
+
+    const std::vector<NoteEvent> partly_empty_baseline = {
+        makeNote(10.5, 11.0, 60, PIANO),
+        makeNote(11.0, 12.0, 55, BASS),
+    };
+    const std::vector<NoteEvent> bass_candidate = {makeNote(11.2, 12.2, 45, BASS)};
+    const RegionRetry::Composition partly_empty = RegionRetry::compose(
+        partly_empty_baseline, bass_candidate, selection, {}, duration, *piano_bass_scope);
+
+    check(partly_empty.valid && partly_empty.requiresEmptyRemovalConfirmation,
+          "the partially emptied composition asks for confirmation");
+
+    const juce::String piano_message = regionRetryEmptyRemovalMessage(partly_empty);
+    check(piano_message.containsIgnoreCase("Piano"),
+          "the confirmation names the emptied piano");
+    check(!piano_message.containsIgnoreCase("Bass"),
+          "the confirmation does not name the bass that keeps its replacement");
+    check(piano_message.containsIgnoreCase("Confirm"),
+          "the confirmation keeps the explicit second-step wording");
+
+    const RegionRetry::Composition both_empty = RegionRetry::compose(
+        partly_empty_baseline, {}, selection, {}, duration, *piano_bass_scope);
+    const juce::String both_message = regionRetryEmptyRemovalMessage(both_empty);
+    check(both_message.containsIgnoreCase("Piano") && both_message.containsIgnoreCase("Bass"),
+          "the confirmation names every emptied selected group");
+
+    const RegionRetry::Composition whole_selection =
+        RegionRetry::compose(partly_empty_baseline, {}, selection, {}, duration);
+    check(whole_selection.removedNotes.size() == partly_empty_baseline.size()
+              && whole_selection.insertedNotes.empty(),
+          "the explicit All notes scope still replaces every eligible note");
+    check(regionRetryEmptyRemovalMessage(whole_selection)
+              == "This candidate removes every note in the selection. Confirm the empty result to accept it.",
+          "the All notes mode keeps the historic whole-selection warning");
+}
+
+void testScopedCompositionProtectsOutOfScopeNotes()
+{
+    const RegionRetry::SourceInterval selection {10.0, 15.0};
+    constexpr double duration = 30.0;
+
+    const std::vector<NoteEvent> baseline = {
+        makeNote(10.5, 11.0, 60, PIANO), // inside piano: removed
+        makeNote(11.0, 12.0, 55, BASS), // inside bass: out of scope, protected
+        makeNote(12.0, 13.0, 36, DRUMS), // inside drums: out of scope, protected
+        makeNote(9.0, 10.5, 62, PIANO), // crosses the start: protected anyway
+    };
+
+    const std::vector<NoteEvent> candidate = {
+        makeNote(10.5, 11.5, 64, PIANO), // in scope: inserted
+        makeNote(11.5, 12.5, 45, BASS), // out of scope: ignored
+        makeNote(12.5, 13.5, 38, DRUMS), // out of scope: ignored
+        makeNote(14.0, 14.5, 30, BASS), // out of scope: ignored
+    };
+
+    auto piano_scope = RegionRetry::ReplacementScope::selected({msl::instrumentGroupFor(PIANO).value()});
+    check(piano_scope.has_value(), "the piano scope is valid");
+
+    const RegionRetry::Composition composition =
+        RegionRetry::compose(baseline, candidate, selection, {}, duration, *piano_scope);
+
+    check(composition.valid, "the scoped composition is valid: " + composition.error);
+
+    const std::vector<NoteEvent> expected_removed = {makeNote(10.5, 11.0, 60, PIANO)};
+    check(sameNotes(composition.removedNotes, expected_removed), "only the in-scope baseline note is removed");
+
+    std::vector<NoteEvent> expected_protected = {
+        makeNote(11.0, 12.0, 55, BASS),
+        makeNote(12.0, 13.0, 36, DRUMS),
+        makeNote(9.0, 10.5, 62, PIANO),
+    };
+    NoteEvent::sortEvents(expected_protected);
+    check(sameNotes(composition.protectedNotes, expected_protected),
+          "out-of-scope and boundary baseline notes are protected in full");
+
+    const std::vector<NoteEvent> expected_inserted = {makeNote(10.5, 11.5, 64, PIANO)};
+    check(sameNotes(composition.insertedNotes, expected_inserted), "only the in-scope candidate is inserted");
+
+    std::vector<NoteEvent> expected_ignored = {
+        makeNote(11.5, 12.5, 45, BASS),
+        makeNote(12.5, 13.5, 38, DRUMS),
+        makeNote(14.0, 14.5, 30, BASS),
+    };
+    NoteEvent::sortEvents(expected_ignored);
+    check(sameNotes(composition.ignoredByScopeNotes, expected_ignored),
+          "out-of-scope candidate notes stay diagnostic and never enter the proposal");
+
+    check(composition.contextOnlyNotes.empty(), "nothing crosses the edges here");
+
+    check(composition.groupChanges.size() == 1 && composition.groupChanges[0].program == PIANO
+              && composition.groupChanges[0].removed == 1 && composition.groupChanges[0].inserted == 1,
+          "the group changes cover the piano only");
+
+    const auto* piano_report =
+        findScopeReport(composition.scopeGroupReports, msl::instrumentGroupFor(PIANO));
+    const auto* bass_report =
+        findScopeReport(composition.scopeGroupReports, msl::instrumentGroupFor(BASS));
+    const auto* drums_report =
+        findScopeReport(composition.scopeGroupReports, msl::instrumentGroupFor(DRUMS));
+
+    check(piano_report != nullptr && piano_report->replaceableCount == 1 && piano_report->removedCount == 1
+              && piano_report->insertedCount == 1 && piano_report->ignoredCandidateCount == 0
+              && !piano_report->wouldEmpty && !piano_report->zeroResult,
+          "the piano report shows a full replacement");
+    check(bass_report != nullptr && bass_report->replaceableCount == 1 && bass_report->removedCount == 0
+              && bass_report->insertedCount == 0 && bass_report->ignoredCandidateCount == 2
+              && bass_report->zeroResult && !bass_report->wouldEmpty,
+          "the bass report shows its notes ignored by the scope");
+    check(drums_report != nullptr && drums_report->ignoredCandidateCount == 1 && drums_report->zeroResult,
+          "the drums report shows its ignored candidate");
+
+    check(!composition.requiresEmptyRemovalConfirmation,
+          "a scoped composition that replaces every selected group needs no empty-removal confirmation");
+
+    const RegionRetry::Composition unscoped =
+        RegionRetry::compose(baseline, candidate, selection, {}, duration);
+    check(unscoped.valid && unscoped.removedNotes.size() == 3 && unscoped.insertedNotes.size() == 4
+              && unscoped.ignoredByScopeNotes.empty(),
+          "the same candidate without a scope replaces the passage as every earlier phase did");
+}
+
+void testScopedCompositionAsksPerGroupForEmptyRemoval()
+{
+    const RegionRetry::SourceInterval selection {10.0, 15.0};
+    constexpr double duration = 30.0;
+
+    auto piano_bass_scope = RegionRetry::ReplacementScope::selected(
+        {msl::instrumentGroupFor(PIANO).value(), msl::instrumentGroupFor(BASS).value()});
+    check(piano_bass_scope.has_value(), "the two-group scope is valid");
+
+    // Both selected instruments are in scope, so the bass note is replaced too and the piano
+    // alone is emptied outright: the destructive outcome is the piano and the confirmation is
+    // asked for it.
+    const std::vector<NoteEvent> baseline = {
+        makeNote(10.5, 11.0, 60, PIANO),
+        makeNote(11.0, 12.0, 55, BASS),
+    };
+    const std::vector<NoteEvent> candidate = {makeNote(11.2, 12.2, 45, BASS)};
+
+    const RegionRetry::Composition composition =
+        RegionRetry::compose(baseline, candidate, selection, {}, duration, *piano_bass_scope);
+
+    check(composition.valid, "the partially emptied composition is valid: " + composition.error);
+    check(composition.removedNotes.size() == 2 && composition.insertedNotes.size() == 1,
+          "both selected groups contributed material");
+    check(composition.requiresEmptyRemovalConfirmation,
+          "a scoped retry that empties one selected group asks for the empty-removal confirmation");
+
+    const auto* piano_report =
+        findScopeReport(composition.scopeGroupReports, msl::instrumentGroupFor(PIANO));
+    const auto* bass_report =
+        findScopeReport(composition.scopeGroupReports, msl::instrumentGroupFor(BASS));
+    check(piano_report != nullptr && piano_report->wouldEmpty && !piano_report->zeroResult,
+          "the emptied piano asks for the confirmation");
+    check(bass_report != nullptr && !bass_report->wouldEmpty && !bass_report->zeroResult,
+          "the repopulated bass needs no confirmation");
+
+    const RegionRetry::Composition unscoped =
+        RegionRetry::compose(baseline, candidate, selection, {}, duration);
+    check(!unscoped.requiresEmptyRemovalConfirmation,
+          "the whole-selection rule unchanged: the passage keeps its material");
+
+    // A selected group with neither baseline nor candidate material is a visible zero result.
+    const std::vector<NoteEvent> piano_only_baseline = {makeNote(10.5, 11.0, 60, PIANO)};
+    const std::vector<NoteEvent> piano_only_candidate = {makeNote(10.5, 11.5, 64, PIANO)};
+    const RegionRetry::Composition empty_bass = RegionRetry::compose(
+        piano_only_baseline, piano_only_candidate, selection, {}, duration, *piano_bass_scope);
+
+    check(empty_bass.valid, "the scope with an absent bass group is valid: " + empty_bass.error);
+    const auto* absent_bass_report =
+        findScopeReport(empty_bass.scopeGroupReports, msl::instrumentGroupFor(BASS));
+    check(absent_bass_report != nullptr && absent_bass_report->zeroResult
+              && absent_bass_report->replaceableCount == 0 && absent_bass_report->removedCount == 0
+              && absent_bass_report->insertedCount == 0,
+          "the absent group is reported as a zero result");
+    check(!empty_bass.requiresEmptyRemovalConfirmation,
+          "an emptied piano keeps its replacement, so no empty-removal confirmation is needed");
+}
+
 void testRetryHistoryKeepsOneUndoLevel()
 {
     const std::vector<NoteEvent> original = {makeNote(0.0, 1.0, 60, PIANO)};
@@ -2778,6 +3088,66 @@ void testRetryStateRoundTripsNotesAndProvenance()
     check(parsed_provenance->modelSize == "medium" && parsed_provenance->device == "metal"
               && parsed_provenance->sourceName == "mix.wav",
           "provenance keeps the model, device and source identity");
+
+    // The replacement scope fields: a fresh default record stays "all", an explicit selected scope
+    // round-trips with its groups and the ignored-by-scope count.
+    check(parsed_provenance->replacementMode == "all" && parsed_provenance->replacementGroups.empty()
+              && parsed_provenance->ignoredByScopeCount == 0,
+          "a provenance without a scope records the whole-replacement default");
+
+    RegionRetryState::Provenance scoped_provenance;
+    scoped_provenance.selectionStart = 10.5;
+    scoped_provenance.selectionEnd = 20.5;
+    scoped_provenance.requestedContextStart = 5.5;
+    scoped_provenance.requestedContextEnd = 25.5;
+    scoped_provenance.effectiveContextStart = 5.5;
+    scoped_provenance.effectiveContextEnd = 25.5;
+    scoped_provenance.originSeconds = 5.5;
+    scoped_provenance.groups = {12, static_cast<int>(msl::DRUM_PROGRAM)};
+    scoped_provenance.modelSize = "medium";
+    scoped_provenance.device = "metal";
+    scoped_provenance.profileLabel = "Piano and bass";
+    scoped_provenance.sourceName = "mix.wav";
+    scoped_provenance.codeVersion = "1.0.0";
+    scoped_provenance.replacementMode = "selected";
+    scoped_provenance.replacementGroups = {12};
+    scoped_provenance.ignoredByScopeCount = 3;
+
+    const std::optional<RegionRetryState::Provenance> parsed_scoped =
+        RegionRetryState::Provenance::parse(scoped_provenance.serialize());
+    check(parsed_scoped.has_value() && parsed_scoped->replacementMode == "selected"
+              && parsed_scoped->replacementGroups.size() == 1 && parsed_scoped->replacementGroups[0] == 12
+              && parsed_scoped->groups.size() == 2 && parsed_scoped->ignoredByScopeCount == 3,
+          "a selected replacement scope round-trips with its groups and ignored count");
+
+    // A genuinely old record knows nothing about the scope: no replacementMode reads as "all",
+    // no replacementGroups read as empty.
+    const std::string old_session_json = R"({
+        "formatVersion": 1,
+        "selectionStart": 10.5,
+        "selectionEnd": 20.5,
+        "requestedContextStart": 5.5,
+        "requestedContextEnd": 25.5,
+        "effectiveContextStart": 5.5,
+        "effectiveContextEnd": 25.5,
+        "originSeconds": 5.5,
+        "acceptedAtUnixMs": 1750000000000,
+        "protectedCount": 4,
+        "removedCount": 7,
+        "insertedCount": 5,
+        "contextOnlyCount": 2,
+        "conflictCount": 0,
+        "derivedCount": 9,
+        "derivedExcludedCount": 1,
+        "acceptedRevision": 12,
+        "groups": [12]
+    })";
+
+    const std::optional<RegionRetryState::Provenance> legacy =
+        RegionRetryState::Provenance::parse(old_session_json);
+    check(legacy.has_value() && legacy->replacementMode == "all" && legacy->replacementGroups.empty()
+              && legacy->ignoredByScopeCount == 0 && legacy->groups.size() == 1,
+          "old provenance without the scope fields is readable and falls back to all");
 
     check(!RegionRetryState::Provenance::parse("not json").has_value(), "malformed provenance is ignored");
     check(!RegionRetryState::Provenance::parse(R"({"formatVersion":1})").has_value(),
@@ -2975,7 +3345,8 @@ void testRetryControllerPublishesOffsetCandidateOnce()
     settings.range.maximum = 70;
 
     std::string error;
-    check(controller.start(crop, settings, {msl::InstrumentGroup::AcousticPiano}, "Piano", 7, 3, &error),
+    check(controller.start(crop, settings, {msl::InstrumentGroup::AcousticPiano},
+                           RegionRetry::ReplacementScope {}, "Piano", 7, 3, &error),
           "a valid crop starts a retry: " + error);
     check(harness.waitStarted(), "the runner is invoked");
     check(waitForRetryState(controller, RegionRetryController::State::Reviewing),
@@ -3030,7 +3401,7 @@ void testRetryControllerCancelDiscardsTheCandidate()
         });
 
     const RegionRetry::CropPlan crop = makeRetryCrop();
-    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, "", 1, 1),
+    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, RegionRetry::ReplacementScope {}, "", 1, 1),
           "the gated retry starts");
     check(harness.waitStarted(), "the gated runner starts");
 
@@ -3046,7 +3417,7 @@ void testRetryControllerCancelDiscardsTheCandidate()
 
     harness.block = false;
 
-    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, "", 2, 1),
+    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, RegionRetry::ReplacementScope {}, "", 2, 1),
           "a retry can start after cancellation");
     check(waitForRetryState(controller, RegionRetryController::State::Reviewing),
           "the next retry reaches review");
@@ -3076,7 +3447,7 @@ void testRetryControllerStaleCompletionIsIgnored()
         });
 
     const RegionRetry::CropPlan crop = makeRetryCrop();
-    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, "", 1, 1),
+    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, RegionRetry::ReplacementScope {}, "", 1, 1),
           "the stale-completion job starts");
     check(harness.waitStarted(), "the stale-completion runner starts");
 
@@ -3085,7 +3456,7 @@ void testRetryControllerStaleCompletionIsIgnored()
     check(controller.isWorkerActive(), "clear still tracks the settling worker");
 
     std::string error;
-    check(!controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, "", 1, 1, &error),
+    check(!controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, RegionRetry::ReplacementScope {}, "", 1, 1, &error),
           "a new job is refused while the cleared worker is still settling: " + error);
 
     harness.releaseNow();
@@ -3094,7 +3465,7 @@ void testRetryControllerStaleCompletionIsIgnored()
           "the stale worker settles without changing state");
     check(controller.getCandidateSourceNotes().empty(), "a stale completion never publishes a candidate");
 
-    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, "", 1, 1),
+    check(controller.start(crop, {}, {msl::InstrumentGroup::AcousticPiano}, RegionRetry::ReplacementScope {}, "", 1, 1),
           "a new job is allowed once the stale worker is gone");
     check(waitForRetryState(controller, RegionRetryController::State::Reviewing),
           "the new job is published normally");
@@ -3110,7 +3481,7 @@ void testRetryControllerRejectsInvalidJobsAndCandidates()
     const RegionRetry::CropPlan crop = makeRetryCrop();
 
     std::string error;
-    check(!controller.start(crop, {}, {}, "", 0, 0, &error), "a retry without a runner is refused");
+    check(!controller.start(crop, {}, {}, RegionRetry::ReplacementScope {}, "", 0, 0, &error), "a retry without a runner is refused");
 
     controller.setRunner(
         [&harness](const RegionRetry::CropPlan& inCrop,
@@ -3123,12 +3494,13 @@ void testRetryControllerRejectsInvalidJobsAndCandidates()
         });
 
     RegionRetry::CropPlan invalid_crop;
-    check(!controller.start(invalid_crop, {}, {}, "", 0, 0, &error), "an invalid crop is refused");
+    check(!controller.start(invalid_crop, {}, {}, RegionRetry::ReplacementScope {}, "", 0, 0, &error),
+          "an invalid crop is refused");
 
     harness.block = true;
-    check(controller.start(crop, {}, {}, "", 0, 0, &error), "the first job starts");
+    check(controller.start(crop, {}, {}, RegionRetry::ReplacementScope {}, "", 0, 0, &error), "the first job starts");
     check(harness.waitStarted(), "the first runner starts");
-    check(!controller.start(crop, {}, {}, "", 0, 0, &error), "a second job is refused while one runs");
+    check(!controller.start(crop, {}, {}, RegionRetry::ReplacementScope {}, "", 0, 0, &error), "a second job is refused while one runs");
     check(error.find("still") != std::string::npos, "the refusal explains the active worker");
     harness.releaseNow();
     check(waitForRetryState(controller, RegionRetryController::State::Reviewing),
@@ -3139,7 +3511,7 @@ void testRetryControllerRejectsInvalidJobsAndCandidates()
     harness.notesToReturn = {};
     harness.status = RegionRetryController::RunStatus::Failed;
     harness.error = "model failed";
-    check(controller.start(crop, {}, {}, "", 0, 0, &error), "a failing job starts");
+    check(controller.start(crop, {}, {}, RegionRetry::ReplacementScope {}, "", 0, 0, &error), "a failing job starts");
     check(waitForRetryState(controller, RegionRetryController::State::Idle),
           "a failing job settles back to idle");
     check(controller.getOutcome() == RegionRetryController::Outcome::Failed
@@ -3150,14 +3522,14 @@ void testRetryControllerRejectsInvalidJobsAndCandidates()
     invalid_note.startTime = std::numeric_limits<double>::quiet_NaN();
     harness.status = RegionRetryController::RunStatus::Succeeded;
     harness.notesToReturn = {invalid_note};
-    check(controller.start(crop, {}, {}, "", 0, 0, &error), "an invalid candidate starts");
+    check(controller.start(crop, {}, {}, RegionRetry::ReplacementScope {}, "", 0, 0, &error), "an invalid candidate starts");
     check(waitForRetryState(controller, RegionRetryController::State::Idle),
           "an invalid candidate does not reach review");
     check(controller.getOutcome() == RegionRetryController::Outcome::Failed,
           "an invalid candidate is a failure");
 
     harness.notesToReturn = {makeNote(21.0, 22.0, 60, PIANO)};
-    check(controller.start(crop, {}, {}, "", 0, 0, &error), "an out-of-crop candidate starts");
+    check(controller.start(crop, {}, {}, RegionRetry::ReplacementScope {}, "", 0, 0, &error), "an out-of-crop candidate starts");
     check(waitForRetryState(controller, RegionRetryController::State::Idle),
           "a candidate note outside the crop is refused");
     check(controller.getOutcome() == RegionRetryController::Outcome::Failed
@@ -3165,7 +3537,7 @@ void testRetryControllerRejectsInvalidJobsAndCandidates()
           "the out-of-crop failure explains itself");
 
     harness.notesToReturn = {makeNote(10.0, 11.0, 60, PIANO)};
-    check(controller.start(crop, {}, {}, "", 0, 0, &error), "a valid retry starts again");
+    check(controller.start(crop, {}, {}, RegionRetry::ReplacementScope {}, "", 0, 0, &error), "a valid retry starts again");
     check(waitForRetryState(controller, RegionRetryController::State::Reviewing),
           "a valid candidate reaches review");
     controller.fail("commit guard changed");
@@ -4518,6 +4890,12 @@ int main(int argc, char** argv)
     testRetryCompositionRejectsMergeSeams();
     testRetryCompositionHandlesEmptyAndInvalidCandidates();
     testRetryCompositionAppliesTheRangeAndKeepsDrums();
+    testReplacementScopeValidatesItsGroups();
+    testReplacementGroupToggleKeepsAtLeastOne();
+    testFinalToggleAttemptDoesNotBroadenComposition();
+    testEmptyRemovalMessageNamesOnlyEmptiedGroups();
+    testScopedCompositionProtectsOutOfScopeNotes();
+    testScopedCompositionAsksPerGroupForEmptyRemoval();
     testRetryHistoryKeepsOneUndoLevel();
     testRetryStateRoundTripsNotesAndProvenance();
     testRetrySavedSessionRestoresWorkingNotesAndUndo();

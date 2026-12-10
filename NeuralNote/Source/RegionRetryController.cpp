@@ -50,6 +50,7 @@ void RegionRetryController::setProgressProvider(ProgressProvider inProvider)
 bool RegionRetryController::start(const RegionRetry::CropPlan& inCrop,
                                   InstrumentPresetSettings::Settings inSettings,
                                   std::vector<msl::InstrumentGroup> inGroups,
+                                  RegionRetry::ReplacementScope inScope,
                                   std::string inProfileLabel,
                                   std::uint64_t inAcceptedRevision,
                                   std::uint64_t inSourceGeneration,
@@ -81,6 +82,7 @@ bool RegionRetryController::start(const RegionRetry::CropPlan& inCrop,
     mCrop = inCrop;
     mSettings = std::move(inSettings);
     mGroups = std::move(inGroups);
+    mReplacementScope = std::move(inScope);
     mProfileLabel = std::move(inProfileLabel);
     mAcceptedRevision = inAcceptedRevision;
     mSourceGeneration = inSourceGeneration;
@@ -178,7 +180,7 @@ void RegionRetryController::_reapWorker()
 
     std::string error;
 
-    if (!RegionRetry::areValidNoteEvents(result.cropNotes, &error)) {
+    if (!RegionRetry::areValidCropLocalNoteEvents(result.cropNotes, mCrop.originSeconds, &error)) {
         mState = State::Idle;
         mOutcome = Outcome::Failed;
         mError = error;

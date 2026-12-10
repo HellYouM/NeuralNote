@@ -78,13 +78,77 @@ bool isValidNoteEvent(const NoteEvent& inNote);
 /** @return false with a short reason for the first invalid note in a list. */
 bool areValidNoteEvents(const std::vector<NoteEvent>& inNotes, std::string* outError = nullptr);
 
+/**
+ * The crop-local counterpart for the lists a retry pipeline keeps in crop-local time.
+ *
+ * A sustained baseline note may cross the crop origin, so its local start is negative while it
+ * still sounds inside the analysis audio. Such a note is valid when it stays inside the analysis
+ * audio (`start < 0 < end`) and never reaches before source time zero (`start >= -originSeconds`,
+ * so the exact single offset back to source time yields a note at or after zero). Everything else
+ * matches areValidNoteEvents. An `originSeconds` of 0 makes this the strict source rule.
+ */
+bool areValidCropLocalNoteEvents(const std::vector<NoteEvent>& inNotes,
+                                 double inOriginSeconds,
+                                 std::string* outError = nullptr);
+
 /** Sorts and merges same-program, same-pitch overlaps, the production derivation step. */
 std::vector<NoteEvent> deriveMerged(const std::vector<NoteEvent>& inNotes);
+
+/**
+ * Which notes a retry may replace. AllInstruments keeps the single-shot behavior of every prior
+ * phase; SelectedInstruments replaces only notes whose program belongs to one of the given named
+ * groups and protects everything else exactly as if it were at the selection boundary.
+ *
+ * A program that maps to no named group is out of scope in SelectedInstruments mode, and a scope
+ * value that is not one of msl::allInstrumentGroups() is rejected by selected().
+ */
+struct ReplacementScope {
+    enum class Mode { AllInstruments, SelectedInstruments };
+
+    Mode mode = Mode::AllInstruments;
+
+    /** Sorted, deduplicated named groups; meaningful only in SelectedInstruments mode. */
+    std::vector<msl::InstrumentGroup> groups;
+
+    /** Builds the SelectedInstruments scope, or std::nullopt with a reason when empty or unknown. */
+    static std::optional<ReplacementScope> selected(std::vector<msl::InstrumentGroup> inGroups,
+                                                    std::string* outError = nullptr);
+
+    bool containsProgram(int inProgram) const;
+
+    bool operator==(const ReplacementScope&) const = default;
+};
+
+/**
+ * Toggles one conditioning group in a replacement subset, keeping the subset non-empty.
+ *
+ * Removing the final group is refused: an empty vector is the AllInstruments default, so silently
+ * clearing it would broaden a narrow replacement into every note in the passage. The explicit
+ * "All notes" choice is the only clearing path.
+ *
+ * @return true when the selection changed.
+ */
+bool toggleReplacementGroup(std::vector<msl::InstrumentGroup>& ioGroups, msl::InstrumentGroup inGroup);
 
 struct GroupChange {
     int program = 0;
     std::size_t removed = 0;
     std::size_t inserted = 0;
+};
+
+/** Per-group outcome of a scoped composition, keyed by named instrument group. */
+struct ScopeGroupReport {
+    msl::InstrumentGroup group = {};
+    // Baseline notes of this group inside the selection that plain eligibility would replace.
+    std::size_t replaceableCount = 0;
+    std::size_t removedCount = 0;
+    std::size_t insertedCount = 0;
+    // Candidate notes of this group that stayed out of the proposal because of the scope.
+    std::size_t ignoredCandidateCount = 0;
+    // Every replaceable baseline note of the group removed and none inserted for it.
+    bool wouldEmpty = false;
+    // Nothing was removed or inserted for the group at all.
+    bool zeroResult = false;
 };
 
 struct Composition {
@@ -93,14 +157,18 @@ struct Composition {
     std::string error;
 
     SourceInterval selection;
+    ReplacementScope scope;
 
-    // Raw baseline split by ownership.
+    // Raw baseline split by ownership. Out-of-scope baseline notes are protected in full.
     std::vector<NoteEvent> protectedNotes;
     std::vector<NoteEvent> removedNotes;
 
-    // Raw candidate split by ownership; contextOnlyNotes never enter the proposal.
+    // Raw candidate split by ownership; contextOnlyNotes and ignoredByScopeNotes never enter
+    // the proposal. contextOnlyNotes keeps the boundary-diagnostic meaning of every phase;
+    // ignoredByScopeNotes collects eligible candidate notes the scope excludes.
     std::vector<NoteEvent> insertedNotes;
     std::vector<NoteEvent> contextOnlyNotes;
+    std::vector<NoteEvent> ignoredByScopeNotes;
 
     // Inserted notes overlapping a protected baseline note of the same program and pitch.
     std::vector<NoteEvent> boundaryConflicts;
@@ -113,14 +181,26 @@ struct Composition {
     std::size_t derivedExcludedCount = 0;
 
     std::vector<GroupChange> groupChanges;
+
+    // Reports cover named groups in the replaceable baseline, removed, inserted or ignored notes,
+    // including out-of-scope groups. SelectedInstruments also includes selected groups with no
+    // matching notes. Unnamed groups have no entry.
+    std::vector<ScopeGroupReport> scopeGroupReports;
 };
 
 /**
  * Composes the transaction for one candidate.
  *
- * Protected notes keep their exact values and order; eligible baseline notes are removed; eligible
- * candidate notes are inserted; everything is sorted with NoteEvent::sortEvents. A candidate
- * crossing either edge is retained only as a diagnostic. The composition is invalid when a
+ * Protected notes keep their exact values and order; eligible in-scope baseline notes are removed;
+ * eligible in-scope candidate notes are inserted; everything is sorted with NoteEvent::sortEvents.
+ * A candidate crossing either edge is retained only as a diagnostic (`contextOnlyNotes`), and an
+ * eligible candidate outside the replacement scope is likewise diagnostic-only
+ * (`ignoredByScopeNotes`). Baseline notes outside the scope are protected exactly like boundary
+ * notes and the seam guards apply to them unchanged.
+ *
+ * In SelectedInstruments mode the empty-removal confirmation is per selected group: the
+ * composition requires it when any selected group would be emptied without insertion. In
+ * AllInstruments mode the historic whole-selection rule applies. The composition is invalid when a
  * candidate note is malformed, when an inserted note collides with a protected same-program,
  * same-pitch note, or when the production merge would alter protected material across the seam.
  * Even an invalid composition carries the vectors needed to explain why.
@@ -129,7 +209,8 @@ Composition compose(const std::vector<NoteEvent>& inBaseline,
                     const std::vector<NoteEvent>& inCandidateSourceNotes,
                     const SourceInterval& inSelection,
                     const InstrumentPresetSettings::NoteRangeSettings& inRange,
-                    double inSourceDuration);
+                    double inSourceDuration,
+                    const ReplacementScope& inScope = {});
 
 /** Per-program removed/inserted counts, ascending by program. */
 std::vector<GroupChange> makeGroupChanges(const std::vector<NoteEvent>& inRemoved,

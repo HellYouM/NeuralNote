@@ -96,15 +96,20 @@ bool isEligible(const NoteEvent& inNote, const RegionRetry::SourceInterval& inSe
  * `inSelection` and `inBaselineNotes` are in the same (crop-local) coordinate system as the
  * returned notes; the caller offsets the result to source time exactly once, as it does for a
  * retry. `inSamples` is mono, `inNumSamples` its length and `inSampleRate` the rate it was taken
- * at (the transcription rate). The function is a total function: anything that cannot be decided
- * confidently is returned unchanged and counted as an abstention.
+ * at (the transcription rate). The baseline may contain a sustained note crossing the crop origin;
+ * such context notes start before local zero and may reach `inOriginSeconds` back, i.e. to source
+ * zero (the default of 0.0 accepts none). Notes crossing the origin are context only: eligibility
+ * keeps requiring a start at or after the selection start, so their onsets are never moved. The
+ * function is a total function: anything that cannot be decided confidently is returned unchanged
+ * and counted as an abstention.
  */
 Proposal refine(const float* inSamples,
                 int inNumSamples,
                 double inSampleRate,
                 const RegionRetry::SourceInterval& inSelection,
                 const std::vector<NoteEvent>& inBaselineNotes,
-                const Parameters& inParameters);
+                const Parameters& inParameters,
+                double inOriginSeconds = 0.0);
 } // namespace TimingRefinement
 
 #endif // NN_TIMINGREFINEMENT_H

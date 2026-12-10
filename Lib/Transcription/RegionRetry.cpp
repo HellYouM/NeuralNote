@@ -149,6 +149,45 @@ bool RegionRetry::areValidNoteEvents(const std::vector<NoteEvent>& inNotes, std:
     return true;
 }
 
+bool RegionRetry::areValidCropLocalNoteEvents(const std::vector<NoteEvent>& inNotes,
+                                              double inOriginSeconds,
+                                              std::string* outError)
+{
+    const double origin = std::isfinite(inOriginSeconds) ? std::max(0.0, inOriginSeconds) : 0.0;
+
+    if (inNotes.size() > MAX_RETRY_NOTES) {
+        if (outError != nullptr) {
+            *outError = "The candidate has an implausible number of notes.";
+        }
+        return false;
+    }
+
+    for (const NoteEvent& note: inNotes) {
+        bool valid = false;
+
+        if (std::isfinite(note.startTime) && std::isfinite(note.endTime) && std::isfinite(note.amplitude)) {
+            if (note.startTime >= 0.0) {
+                valid = note.endTime >= note.startTime;
+                // A sustained note crossing the crop origin starts before the crop's local zero,
+                // but it must still sound inside the analysis audio and never before source time
+                // zero, so the explicit single offset back to source time stays valid.
+            } else if (note.startTime >= -origin) {
+                valid = note.endTime > 0.0;
+            }
+        }
+
+        if (!valid || note.pitch < MIN_MIDI_NOTE || note.pitch > MAX_MIDI_NOTE || note.program < 0
+            || note.program >= NUM_INSTRUMENT_IDS || note.amplitude < 0.0 || note.amplitude > 1.0) {
+            if (outError != nullptr) {
+                *outError = "The candidate contains a note with invalid times, pitch, program or amplitude.";
+            }
+            return false;
+        }
+    }
+
+    return true;
+}
+
 std::vector<NoteEvent> RegionRetry::deriveMerged(const std::vector<NoteEvent>& inNotes)
 {
     std::vector<NoteEvent> merged = inNotes;
@@ -182,14 +221,175 @@ std::vector<RegionRetry::GroupChange> RegionRetry::makeGroupChanges(const std::v
     return result;
 }
 
+std::optional<RegionRetry::ReplacementScope> RegionRetry::ReplacementScope::selected(
+    std::vector<msl::InstrumentGroup> inGroups, std::string* outError)
+{
+    auto fail = [outError](const char* inMessage) {
+        if (outError != nullptr) {
+            *outError = inMessage;
+        }
+        return std::optional<ReplacementScope> {};
+    };
+
+    if (inGroups.empty()) {
+        return fail("The replacement scope needs at least one instrument group.");
+    }
+
+    const std::span<const msl::InstrumentGroup> known = msl::allInstrumentGroups();
+
+    for (const msl::InstrumentGroup group: inGroups) {
+        const bool is_known = std::find(known.begin(), known.end(), group) != known.end();
+
+        if (!is_known) {
+            return fail("The replacement scope contains an unknown instrument group.");
+        }
+    }
+
+    std::sort(inGroups.begin(), inGroups.end());
+    inGroups.erase(std::unique(inGroups.begin(), inGroups.end()), inGroups.end());
+
+    ReplacementScope scope;
+    scope.mode = Mode::SelectedInstruments;
+    scope.groups = std::move(inGroups);
+    return scope;
+}
+
+bool RegionRetry::toggleReplacementGroup(std::vector<msl::InstrumentGroup>& ioGroups,
+                                         msl::InstrumentGroup inGroup)
+{
+    const auto where = std::find(ioGroups.begin(), ioGroups.end(), inGroup);
+
+    if (where != ioGroups.end()) {
+        if (ioGroups.size() == 1) {
+            return false;
+        }
+
+        ioGroups.erase(where);
+        return true;
+    }
+
+    ioGroups.push_back(inGroup);
+    std::sort(ioGroups.begin(), ioGroups.end());
+    return true;
+}
+
+bool RegionRetry::ReplacementScope::containsProgram(int inProgram) const
+{
+    if (mode == Mode::AllInstruments) {
+        return true;
+    }
+
+    const std::optional<msl::InstrumentGroup> group = msl::instrumentGroupFor(inProgram);
+
+    if (!group.has_value()) {
+        return false;
+    }
+
+    return std::find(groups.begin(), groups.end(), *group) != groups.end();
+}
+
+namespace
+{
+/** Named-group reports over the composed transaction; unnamed programs have no entry. */
+std::vector<RegionRetry::ScopeGroupReport> makeScopeGroupReports(
+    const RegionRetry::ReplacementScope& inScope,
+    const std::vector<NoteEvent>& inBaseline,
+    const RegionRetry::SourceInterval& inSelection,
+    const std::vector<NoteEvent>& inRemoved,
+    const std::vector<NoteEvent>& inInserted,
+    const std::vector<NoteEvent>& inIgnored)
+{
+    std::map<msl::InstrumentGroup, RegionRetry::ScopeGroupReport> reports;
+
+    auto reportFor = [&reports](const msl::InstrumentGroup inGroup) -> RegionRetry::ScopeGroupReport& {
+        return reports[inGroup];
+    };
+
+    for (const NoteEvent& note: inBaseline) {
+        if (RegionRetry::isEligibleForReplacement(note, inSelection)) {
+            const std::optional<msl::InstrumentGroup> group = msl::instrumentGroupFor(note.program);
+
+            if (group.has_value()) {
+                reportFor(*group).replaceableCount += 1;
+            }
+        }
+    }
+
+    for (const NoteEvent& note: inRemoved) {
+        if (const std::optional<msl::InstrumentGroup> group = msl::instrumentGroupFor(note.program);
+            group.has_value()) {
+            reportFor(*group).removedCount += 1;
+        }
+    }
+
+    for (const NoteEvent& note: inInserted) {
+        if (const std::optional<msl::InstrumentGroup> group = msl::instrumentGroupFor(note.program);
+            group.has_value()) {
+            reportFor(*group).insertedCount += 1;
+        }
+    }
+
+    for (const NoteEvent& note: inIgnored) {
+        if (const std::optional<msl::InstrumentGroup> group = msl::instrumentGroupFor(note.program);
+            group.has_value()) {
+            reportFor(*group).ignoredCandidateCount += 1;
+        }
+    }
+
+    if (inScope.mode == RegionRetry::ReplacementScope::Mode::SelectedInstruments) {
+        for (const msl::InstrumentGroup group: inScope.groups) {
+            reportFor(group);
+        }
+    }
+
+    std::vector<RegionRetry::ScopeGroupReport> result;
+    result.reserve(reports.size());
+
+    for (auto& [group, report]: reports) {
+        report.group = group;
+        report.wouldEmpty = report.removedCount > 0 && report.insertedCount == 0;
+        report.zeroResult = report.removedCount == 0 && report.insertedCount == 0;
+        result.push_back(report);
+    }
+
+    return result;
+}
+
+bool scopedEmptyRemovalRequired(const std::vector<NoteEvent>& inRemoved,
+                                const std::vector<NoteEvent>& inInserted,
+                                const std::vector<msl::InstrumentGroup>& inGroups)
+{
+    for (const msl::InstrumentGroup group: inGroups) {
+        const auto removed = static_cast<std::size_t>(std::count_if(inRemoved.begin(), inRemoved.end(),
+                                                    [group](const NoteEvent& inNote) {
+                                                        return msl::instrumentGroupFor(inNote.program)
+                                                               == group;
+                                                    }));
+        const auto inserted = static_cast<std::size_t>(std::count_if(inInserted.begin(), inInserted.end(),
+                                                     [group](const NoteEvent& inNote) {
+                                                         return msl::instrumentGroupFor(inNote.program)
+                                                                == group;
+                                                     }));
+
+        if (removed > 0 && inserted == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+} // namespace
+
 RegionRetry::Composition RegionRetry::compose(const std::vector<NoteEvent>& inBaseline,
                                               const std::vector<NoteEvent>& inCandidateSourceNotes,
                                               const SourceInterval& inSelection,
                                               const InstrumentPresetSettings::NoteRangeSettings& inRange,
-                                              double inSourceDuration)
+                                              double inSourceDuration,
+                                              const ReplacementScope& inScope)
 {
     Composition result;
     result.selection = inSelection;
+    result.scope = inScope;
 
     if (!isValidInterval(inSelection, inSourceDuration, &result.error)) {
         return result;
@@ -200,8 +400,10 @@ RegionRetry::Composition RegionRetry::compose(const std::vector<NoteEvent>& inBa
         return result;
     }
 
+    // An eligible baseline note outside the replacement scope is protected whole, exactly like a
+    // boundary note, so the seam guards below preserve it byte for byte.
     for (const NoteEvent& note: inBaseline) {
-        if (isEligibleForReplacement(note, inSelection)) {
+        if (isEligibleForReplacement(note, inSelection) && inScope.containsProgram(note.program)) {
             result.removedNotes.push_back(note);
         } else {
             result.protectedNotes.push_back(note);
@@ -217,15 +419,33 @@ RegionRetry::Composition RegionRetry::compose(const std::vector<NoteEvent>& inBa
     }
 
     for (const NoteEvent& note: inCandidateSourceNotes) {
-        if (isEligibleForReplacement(note, inSelection)) {
+        if (!isEligibleForReplacement(note, inSelection)) {
+            result.contextOnlyNotes.push_back(note);
+        } else if (inScope.containsProgram(note.program)) {
             result.insertedNotes.push_back(note);
         } else {
-            result.contextOnlyNotes.push_back(note);
+            result.ignoredByScopeNotes.push_back(note);
         }
     }
 
     sortNotes(result.insertedNotes);
     sortNotes(result.contextOnlyNotes);
+    sortNotes(result.ignoredByScopeNotes);
+
+    result.scopeGroupReports = makeScopeGroupReports(inScope,
+                                                     inBaseline,
+                                                     inSelection,
+                                                     result.removedNotes,
+                                                     result.insertedNotes,
+                                                     result.ignoredByScopeNotes);
+
+    // Selected mode replaces per group: one selected instrument can be emptied while another keeps
+    // its material, and that destructive outcome needs its own confirmation. AllInstruments mode
+    // keeps the historic whole-selection rule.
+    result.requiresEmptyRemovalConfirmation =
+        inScope.mode == ReplacementScope::Mode::SelectedInstruments
+            ? scopedEmptyRemovalRequired(result.removedNotes, result.insertedNotes, inScope.groups)
+            : result.insertedNotes.empty() && !result.removedNotes.empty();
 
     for (const NoteEvent& candidate: result.insertedNotes) {
         if (overlapsAny(candidate, result.protectedNotes)) {
@@ -267,7 +487,6 @@ RegionRetry::Composition RegionRetry::compose(const std::vector<NoteEvent>& inBa
     result.derivedExcludedCount = filtered.excludedCount;
 
     result.groupChanges = makeGroupChanges(result.removedNotes, result.insertedNotes);
-    result.requiresEmptyRemovalConfirmation = result.insertedNotes.empty() && !result.removedNotes.empty();
 
     if (!result.boundaryConflicts.empty()) {
         result.error = "The candidate overlaps notes that the selection protects at its boundary.";
