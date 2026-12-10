@@ -57,11 +57,15 @@ See the [MIDI comparison tools](Tools/README.md), [MCP guide](Tools/mcp_bridge/R
 Download the latest release for your platform from the [website](https://neuralnote.co/#download) or 
 [releases page](https://github.com/DamRsn/NeuralNote/releases).
 
-- **macOS:** `NeuralNote_Installer_Mac_arm64.pkg` for Apple Silicon, `NeuralNote_Installer_Mac_x64.pkg` for Intel Macs.
-  Both install the Standalone app, VST3 and AU, and are signed and notarized.
+- **macOS 11 or later:** `NeuralNote_Installer_Mac_arm64.pkg` for Apple Silicon, `NeuralNote_Installer_Mac_x64.pkg` for
+  Intel Macs. Both install the Standalone app, VST3 and AU, and are signed and notarized.
 - **Windows (x64):** `NeuralNote_Installer_Windows_x64.exe` installs the Standalone app and VST3. It is not code signed,
   so Windows may warn you before running it for the first time.
-- **Linux:** prebuilt binaries are coming soon. In the meantime, you can [build from source](#build-from-source).
+- **Linux (x64):** `NeuralNote_Linux_x64.tar.gz` contains the Standalone app and VST3. Extract it and run
+  `./install.sh` in the extracted folder, which installs both for your user (`~/.local/bin`, `~/.vst3` and a menu
+  entry). `--app` or `--vst3` installs only one of them, `sudo ./install.sh --system` installs them for every user in
+  `/usr/local` instead, and `--uninstall` removes them. It needs glibc 2.35 or later (Ubuntu 22.04 or later, for example) and these libraries: `libcurl.so.4` (the
+  OpenSSL build), `libasound.so.2`, `libfontconfig.so.1` and `libfreetype.so.6`. `install.sh` checks for them.
 
 The transcription model is not included. Download it from within NeuralNote the first time you open it (see
 [Models and performance](#models-and-performance)).
@@ -72,7 +76,7 @@ NeuralNote is a simple AudioFX plugin (VST®3/AU/Standalone app) that you apply 
 
 - Gather some audio:
   - Click record. This works both when recording live and when playing the track in your DAW.
-  - Or drop an audio file on the plugin (.wav, .aiff, .flac, .mp3 and .ogg (vorbis) are supported).
+  - Or drop an audio file on the plugin (.wav, .aiff, .flac, .mp3, .ogg (vorbis) and, on macOS, .m4a are supported).
 - Select the instruments to transcribe in the left panel, or select `Automatic` to let the model detect them.
   - Transcriptions tend to be better when the model is given the correct set of instruments.
 - Click `Transcribe`. The transcription runs in the background, and the MIDI fills into the piano roll as it is
@@ -109,6 +113,8 @@ You can remove a model by deleting it from this folder, and re-download it at an
 
 **Hardware.** Transcription speed depends mostly on the model size and on your hardware. The GPU is used when available,
 through Metal on macOS and Vulkan on Windows and Linux. A GPU is strongly recommended for the `medium` and `large` models.
+On Linux, the GPU needs Vulkan: the Vulkan loader (`libvulkan.so.1`) and a Vulkan driver for your GPU. If
+**Settings > Compute device** lists only the CPU, check that both are installed.
 **Settings > Compute device** picks the device: Auto (the default, which names the device it chose), a specific GPU, or
 the CPU. The choice applies from the next transcription, and GPUs added or removed later are listed after restarting
 NeuralNote (or your DAW). Only a few GPUs have been tested so far. If transcription fails, gives wrong results or is
@@ -202,7 +208,6 @@ public API. The GGUF weights it loads are available on
 
 ## Roadmap
 
-- Prebuilt binaries for Linux
 - MIDI out, with per-instrument channel selection
 - CLI
 - Performance optimizations

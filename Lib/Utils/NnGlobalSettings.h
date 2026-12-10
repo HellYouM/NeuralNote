@@ -9,6 +9,8 @@
 
 #include <string>
 
+#include <juce_core/juce_core.h>
+
 #include "NnLogger.h"
 #include "TranscriptionConstants.h"
 
@@ -86,6 +88,15 @@ struct DemucsSettings
 
 DemucsSettings getDemucsSettings();
 void setDemucsSettings(const DemucsSettings& inSettings);
+
+/** Where the audio file chooser last picked a file. Empty if unset or gone, which leaves the
+    starting folder to the OS. */
+juce::File getAudioLoadDirectory();
+void setAudioLoadDirectory(const juce::File& inDirectory);
+
+/** Where a MIDI file was last exported, or the default export directory if unset or gone. */
+juce::File getMidiExportDirectory();
+void setMidiExportDirectory(const juce::File& inDirectory);
 
 } // namespace NnGlobalSettings
 

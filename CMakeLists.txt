@@ -1,7 +1,7 @@
 # Modified by HellYouM for the NeuralNote fork.
 
 cmake_minimum_required(VERSION 3.24)
-project(NeuralNotePlugin VERSION 2.1.0)
+project(NeuralNotePlugin VERSION 2.2.1)
 
 # C++ settings
 set(CMAKE_CXX_STANDARD 23)
@@ -102,7 +102,7 @@ add_subdirectory(ThirdParty/muscriptor.cpp/cpp muscriptor)
 # code regardless of whether the plugin itself is built Debug or Release.
 # NEURALNOTE_MUSCRIPTOR_DEBUG opts back into following the plugin's build type.
 if (NOT NEURALNOTE_MUSCRIPTOR_DEBUG)
-  foreach (muscriptor_target muscriptor_ggml ggml ggml-base ggml-cpu ggml-metal pffft)
+  foreach (muscriptor_target muscriptor_ggml muscriptor_ggml_cpu ggml ggml-base ggml-cpu ggml-metal pffft)
     if (TARGET ${muscriptor_target})
       if (MSVC)
         target_compile_options(${muscriptor_target} PRIVATE /O2 /DNDEBUG)
@@ -225,6 +225,19 @@ foreach (format Standalone VST3 AU)
     muscriptor_add_metal_library(${BaseTargetName}_${format})
   endif ()
 endforeach ()
+
+# Shipped Linux binaries carry their own C++ runtime instead of needing the build machine's.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(${BaseTargetName} PUBLIC -static-libstdc++ -static-libgcc)
+
+  # The VST3 exports its entry points only, so the host's own libstdc++ or ggml cannot interpose on
+  # the copies linked into it. -z defs fails the link on any symbol left to resolve at load time.
+  if (TARGET ${BaseTargetName}_VST3)
+    set(nn_vst3_exports "${CMAKE_CURRENT_BINARY_DIR}/vst3_exports.map")
+    file(WRITE "${nn_vst3_exports}" "{ global: GetPluginFactory; ModuleEntry; ModuleExit; local: *; };\n")
+    target_link_options(${BaseTargetName}_VST3 PRIVATE "-Wl,--version-script=${nn_vst3_exports}" -Wl,-z,defs)
+  endif ()
+endif ()
 
 if (${LTO})
   target_link_libraries(${BaseTargetName} PUBLIC juce_recommended_lto_flags)

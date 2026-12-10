@@ -33,6 +33,8 @@ namespace
     const char* DEMUCS_TWO_GUITARS_KEY = "demucsTwoGuitars";
 
     const char* DEFAULT_DEMUCS_REVISION = "3c5ee475be622df764938de97e4281a7b07ffa58";
+    const char* AUDIO_LOAD_DIRECTORY_KEY = "audioLoadDirectory";
+    const char* MIDI_EXPORT_DIRECTORY_KEY = "midiExportDirectory";
 
     /**
      * Deleted by JUCE's own shutdown, while the message manager still exists: the file is a Timer,
@@ -136,8 +138,23 @@ namespace
         return settings;
     }
 
+    /** The stored directory, or empty if it is unset or no longer exists. The key is left as is,
+        so a folder on an unmounted drive comes back once the drive does. */
+    juce::File _getExistingDirectory(const char* inKey)
+    {
+        const juce::String path = properties().getValue(inKey);
+
+        if (!juce::File::isAbsolutePath(path)) {
+            return {};
+        }
+
+        const juce::File directory(path);
+        return directory.isDirectory() ? directory : juce::File {};
+    }
+
     /** Each getter means "what is stored, or the default in force", so writing them all back
-        fills in the keys nobody has touched. */
+        fills in the keys nobody has touched. The directory keys are left out: writing back their
+        fallbacks would pin them, and only their own setters store them. */
     void _saveAllSettings()
     {
         auto& props = properties();
@@ -284,6 +301,29 @@ void setDemucsSettings(const DemucsSettings& inSettings)
     props.setValue(DEMUCS_DEVICE_KEY, juce::String(inSettings.device));
     props.setValue(DEMUCS_REVISION_KEY, juce::String(inSettings.modelRevision));
     props.setValue(DEMUCS_TWO_GUITARS_KEY, inSettings.twoGuitars);
+    _saveAllSettings();
+}
+
+juce::File getAudioLoadDirectory()
+{
+    return _getExistingDirectory(AUDIO_LOAD_DIRECTORY_KEY);
+}
+
+void setAudioLoadDirectory(const juce::File& inDirectory)
+{
+    properties().setValue(AUDIO_LOAD_DIRECTORY_KEY, inDirectory.getFullPathName());
+    _saveAllSettings();
+}
+
+juce::File getMidiExportDirectory()
+{
+    const juce::File directory = _getExistingDirectory(MIDI_EXPORT_DIRECTORY_KEY);
+    return directory == juce::File {} ? NNFileUtils::getDefaultMidiExportDirectory() : directory;
+}
+
+void setMidiExportDirectory(const juce::File& inDirectory)
+{
+    properties().setValue(MIDI_EXPORT_DIRECTORY_KEY, inDirectory.getFullPathName());
     _saveAllSettings();
 }
 
